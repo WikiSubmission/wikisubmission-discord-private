@@ -1,3 +1,4 @@
+import { Status } from "discord.js";
 import dotenv from "dotenv";
 import http from "http";
 import { Bot } from "./bot/client";
@@ -26,9 +27,28 @@ import { Bot } from "./bot/client";
 
   // [Server]
   const server = http.createServer((req, res) => {
-    if (req.url === "/" || (req.url === "/health" && req.method === "GET")) {
-      res.writeHead(200, { "Content-Type": "application/json" });
+    const path = req.url?.split("?")[0];
+    res.setHeader("Content-Type", "application/json");
+
+    if (path === "/health") {
+      // The client's own status stays Ready after a disconnect, so check each shard too.
+      const shards = Bot.client.ws.shards;
+      const healthy =
+        Bot.client.isReady() &&
+        shards.every((shard) => shard.status === Status.Ready);
+
+      res.statusCode = healthy ? 200 : 503;
+      res.end(
+        JSON.stringify({
+          status: healthy ? "ok" : "unavailable",
+          shards: shards.map((shard) => Status[shard.status]),
+        })
+      );
+    } else if (path === "/") {
       res.end(JSON.stringify({ status: "ok" }));
+    } else {
+      res.statusCode = 404;
+      res.end(JSON.stringify({ status: "not found" }));
     }
   });
 
