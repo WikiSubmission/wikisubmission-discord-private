@@ -30,7 +30,7 @@ export const SelectableRoles: {
   },
   {
     category: "Hadith Rejection",
-    roleNames: ["Reject Hadith", "Do not reject Hadith"],
+    roleNames: ["Hadith Rejector", "Do not reject Hadith"],
   },
   {
     category: "Age",
