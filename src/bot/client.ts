@@ -363,7 +363,8 @@ export class Bot {
       }
 
       // ---- OTHER INTERACTIONS ----
-      else {
+      // Buttons and select menus are handled by the event listeners and collectors.
+      else if (!interaction.isMessageComponent()) {
         console.log(
           `[${interaction.id}] Unknown or unhandled interaction type: ${interaction.type}`
         );

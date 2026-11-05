@@ -48,6 +48,8 @@ export default function listener(): WEventListener {
 
         const addedRoles: string[] = [];
         const removedRoles: string[] = [];
+        const missingRoles: string[] = [];
+        const failedRoles: string[] = [];
         let errorMessage: string | null = null;
 
         for (const role of requestedRoles) {
@@ -103,13 +105,30 @@ export default function listener(): WEventListener {
                   }
                 }
               } catch (error) {
+                failedRoles.push(internalReferenceRoleName);
                 logError(error, "interaction-button-[roles-select]");
               }
+            } else {
+              missingRoles.push(internalReferenceRoleName);
+              console.warn(
+                `[Choose Roles] Role "${getActualRoleName(internalReferenceRoleName)}" does not exist in guild "${guild.name}" (requested by ${member.user.username})`
+              );
             }
           } else {
             errorMessage = `No role found for \`${role.roleName}\``;
           }
         }
+
+        const problems = [
+          missingRoles.length > 0
+            ? `not set up on this server: "${missingRoles.join(", ")}"`
+            : null,
+          failedRoles.length > 0
+            ? `could not be assigned: "${failedRoles.join(", ")}"`
+            : null,
+        ]
+          .filter(Boolean)
+          .join("; ");
 
         if (errorMessage) {
           await interaction.reply({
@@ -121,7 +140,7 @@ export default function listener(): WEventListener {
             content: `\`Success\` – added ${addedRoles.map((id) => `<@&${id}>`).join(", ")} role${removedRoles.length > 0
                 ? ` (replacing: ${removedRoles.map((i) => `<@&${i}>`).join(", ")})`
                 : ""
-              }`,
+              }${problems ? `\n\`Error\` – ${problems}` : ""}`,
             flags: ["Ephemeral"],
           });
 
@@ -162,7 +181,7 @@ export default function listener(): WEventListener {
           });
         } else {
           await interaction.reply({
-            content: `\`Error\` – no roles were added`,
+            content: `\`Error\` – no roles were added${problems ? ` (${problems})` : ""}`,
             flags: ["Ephemeral"],
           });
         }
