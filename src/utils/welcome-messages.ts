@@ -97,8 +97,13 @@ export async function saveWelcomeMessagesConfig(
 
 function renderTemplate(value: string, member: GuildMember): string {
   const chooseRoles = member.guild.channels.cache.find(
-    (channel) => channel.name === "choose-roles"
+    (channel) => channel.name === "choose-roles" && channel.isTextBased()
   );
+  const roleChannel =
+    chooseRoles ??
+    member.guild.channels.cache.find(
+      (channel) => channel.name.includes("choose-roles") && channel.isTextBased()
+    );
 
   const replace = (source: string, target: string, replacement: string) =>
     source.split(target).join(replacement);
@@ -107,7 +112,9 @@ function renderTemplate(value: string, member: GuildMember): string {
   return replace(
     withServer,
     "{choose-roles}",
-    chooseRoles ? `<#${chooseRoles.id}>` : "the choose-roles channel"
+    roleChannel
+      ? `[#choose-roles](https://discord.com/channels/${member.guild.id}/${roleChannel.id})`
+      : "the choose-roles channel"
   );
 }
 
