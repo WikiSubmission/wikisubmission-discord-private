@@ -8,6 +8,10 @@ import { stringifyRoles } from "../utils/stringify-roles";
 import { syncMember } from "../utils/sync-member";
 import { getRole, getActualRoleName } from "../utils/get-role";
 import { logError } from "../utils/log-error";
+import {
+  buildWelcomeEmbeds,
+  getWelcomeMessagesConfig,
+} from "../utils/welcome-messages";
 
 export default function listener(): WEventListener {
   return {
@@ -84,25 +88,18 @@ export default function listener(): WEventListener {
             ],
           });
 
+          const welcomeConfig = await getWelcomeMessagesConfig(
+            member.guild.id
+          );
+          const [welcomeEmbed, warningEmbed] = buildWelcomeEmbeds(
+            welcomeConfig,
+            member
+          );
           await channels["admissions"].send({
             content: `<@${member.user.id}>`,
-            embeds: [
-              new EmbedBuilder()
-                .setTitle("Peace be upon you!")
-                .setThumbnail(member.displayAvatarURL())
-                .setColor("DarkBlue")
-                .setTimestamp(Date.now())
-                .setDescription(
-                  `**Welcome to 19,** <@${member.user.id}>. Join <#${getChannel("VC1", "text", member)?.id || "576134569338732565"}> any time to get involved in discussions, ask questions, share your thoughts, or just listen in.\n\nYou can choose your server-roles at <#${getChannel("choose-roles", "text", member)?.id || "576134569338732565"}>.`
-                )
-                .setFooter({
-                  text:
-                    member.guild.memberCount % 19 === 0
-                      ? `Members: ${member.guild.memberCount} (19 x ${Math.floor(member.guild.memberCount / 19)}) • ${member.user.username}`
-                      : `Members: ${member.guild.memberCount} • ${member.user.username}`,
-                }),
-            ],
+            embeds: [welcomeEmbed],
           });
+          await channels["admissions"].send({ embeds: [warningEmbed] });
         }
 
         // [Case: member found i.e. rejoined]
