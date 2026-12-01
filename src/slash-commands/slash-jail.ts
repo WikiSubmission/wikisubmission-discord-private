@@ -30,6 +30,10 @@ export default function Command(): WSlashCommand {
     access_control: "MOD_AND_ABOVE",
     execute: async (interaction) => {
       try {
+        // Acknowledge before the Discord/API/database work below. Discord
+        // invalidates interactions whose first response takes too long.
+        await interaction.deferReply({ flags: ["Ephemeral"] });
+
         // [Fetch suspect]
         const suspectID = interaction.options.get("user")?.value as string;
         var suspect = interaction.guild?.members.cache.get(suspectID);
@@ -37,9 +41,8 @@ export default function Command(): WSlashCommand {
         if (!suspectID || !suspect) {
           suspect = await interaction.guild?.members.fetch(suspectID);
           if (!suspect) {
-            await interaction.reply({
+            await interaction.editReply({
               content: `User "<@${suspectID}>" not found`,
-              flags: ["Ephemeral"],
             });
             return;
           }
@@ -48,17 +51,15 @@ export default function Command(): WSlashCommand {
         const channels = getChannels(["reflection-room", "staff-log"]);
         const jailRole = getRole("Jail", interaction);
         if (!channels) {
-          await interaction.reply({
+          await interaction.editReply({
             content: `At least one channel is missing: reflection-room, staff-log`,
-            flags: ["Ephemeral"],
           });
           return;
         }
 
         if (!jailRole) {
-          await interaction.reply({
+          await interaction.editReply({
             content: `Reflection room role not found`,
-            flags: ["Ephemeral"],
           });
           return;
         }
@@ -67,18 +68,16 @@ export default function Command(): WSlashCommand {
         if (
           suspect.roles.cache.has(getRole("Unverified", interaction)?.id || "")
         ) {
-          await interaction.reply({
+          await interaction.editReply({
             content: `User "<@${suspectID}>" is currently in verification. To move them out, use \`/verify\`.`,
-            flags: ["Ephemeral"],
           });
           return;
         }
 
         // [No friendly fire]
         if (authenticateMember(suspect, "MOD_AND_ABOVE")) {
-          await interaction.reply({
+          await interaction.editReply({
             content: `No friendly fire!`,
-            flags: ["Ephemeral"],
           });
           return;
         }
@@ -87,9 +86,8 @@ export default function Command(): WSlashCommand {
         try {
           await suspect.roles.add(jailRole);
         } catch (error) {
-          await interaction.reply({
+          await interaction.editReply({
             content: `Failed to send user "<@${suspectID}>" to the reflection room (permission/role error).`,
-            flags: ["Ephemeral"],
           });
           return;
         }
@@ -179,16 +177,22 @@ export default function Command(): WSlashCommand {
           }
         }
         // [Reply]
-        await interaction.reply({
+        await interaction.editReply({
           content: `✅ Sent <@${suspectID}> to the reflection room.`,
-          flags: ["Ephemeral"],
         });
       } catch (error) {
-        await interaction.reply({
-          content: `\`Internal Server Error\``,
-          flags: ["Ephemeral"],
-        });
         logError(error, __filename);
+
+        try {
+          const response = { content: `\`Internal Server Error\`` };
+          if (interaction.deferred || interaction.replied) {
+            await interaction.editReply(response);
+          } else {
+            await interaction.reply({ ...response, flags: ["Ephemeral"] });
+          }
+        } catch (responseError) {
+          logError(responseError, `${__filename} (error response)`);
+        }
         return;
       }
     },
