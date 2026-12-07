@@ -139,7 +139,8 @@ export function buildWelcomeEmbeds(
     welcome.setImage(config.welcomeImageUrl);
   }
   if (isWelcomeImageUrl(config.warningImageUrl)) {
-    warning.setImage(config.warningImageUrl);
+    // Discord can't resize embed images, so show it at thumbnail size.
+    warning.setThumbnail(config.warningImageUrl);
   }
 
   return [welcome, warning];
