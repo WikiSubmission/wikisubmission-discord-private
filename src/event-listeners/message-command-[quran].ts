@@ -2,7 +2,7 @@ import { EmbedBuilder } from "discord.js";
 import { WEventListener } from "../types/w-event-listener";
 import { stimulateDelay } from "../utils/stimulate-delay";
 import { logError } from "../utils/log-error";
-import { wsApi } from "../utils/ws-api";
+import { wsApi, getTransliteratedChapterTitle } from "../utils/ws-api";
 import { normalizeQuranVerseQuery } from "../utils/normalize-quran-verse-query";
 
 export default function listener(): WEventListener {
@@ -56,7 +56,7 @@ export default function listener(): WEventListener {
                 }
                 description += `**[${verse.vk}]** ${safeMarkdown(`${verse.tr?.["en"]?.tx ?? ""}\n\n`)}`;
                 if (isEqCommand) {
-                  description += `${verse.tr?.["ar"]?.tx ?? ""}\n\n`;
+                  description += `(${toArabicDigits(verse.vk ?? "")}) ${verse.tr?.["ar"]?.tx ?? ""}\n\n`;
                 }
                 if (verse.tr?.["en"]?.f) {
                   description += `*${safeMarkdown(verse.tr["en"].f)}*\n\n`;
@@ -72,16 +72,18 @@ export default function listener(): WEventListener {
           if (!description.trim()) return;
 
           const chunks = splitToChunks(description);
-          const chapterTitle = response.chapters[0]?.titles?.["en"] ?? "Quran";
+          const title = await buildTitle(response.chapters);
 
           let i = 0;
           for (const chunk of chunks) {
             await message.reply({
               embeds: [
                 new EmbedBuilder()
-                  .setTitle(`${chapterTitle}${i > 1 ? ` (cont'd)` : ``}`)
+                  .setTitle(title)
                   .setDescription(chunk)
-                  .setFooter({ text: `Quran: The Final Testament` })
+                  .setFooter({
+                    text: `Quran: The Final Testament${chunks.length > 1 ? ` • Page ${i + 1}/${chunks.length}` : ``}`,
+                  })
                   .setColor("DarkButNotBlack"),
               ],
             });
@@ -106,6 +108,23 @@ export default function listener(): WEventListener {
       }
     },
   };
+}
+
+type QuranChapter = NonNullable<
+  Awaited<ReturnType<typeof wsApi.getQuran>>["chapters"]
+>[number];
+
+/** Matches the public bot: "Sura 49, The Walls (Al-Hujurãt)", or "Quran" across chapters. */
+async function buildTitle(chapters: QuranChapter[]): Promise<string> {
+  if (chapters.length !== 1) return "Quran";
+  const chNum = chapters[0].cn ?? 0;
+  const chTitle = chapters[0].titles?.["en"] ?? "";
+  const chTranslit = await getTransliteratedChapterTitle(chNum);
+  return `Sura ${chNum}, ${chTitle}${chTranslit ? ` (${chTranslit})` : ""}`.substring(0, 256);
+}
+
+function toArabicDigits(text: string): string {
+  return text.replace(/\d/g, (d) => "٠١٢٣٤٥٦٧٨٩"[Number(d)]);
 }
 
 function detectQuranicVerses(text: string): string[] {
