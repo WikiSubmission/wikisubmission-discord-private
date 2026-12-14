@@ -32,6 +32,116 @@ export type Database = {
         };
         Relationships: [];
       };
+      ws_discord_communities: {
+        Row: {
+          access_notes: string | null;
+          archived_at: string | null;
+          created_at: string;
+          guild_id: string;
+          id: number;
+          is_private: boolean;
+          name: string;
+          purpose: string;
+          request_message_id: string | null;
+          requested_by_id: string;
+          requested_owner_ids: string[];
+          reviewed_at: string | null;
+          reviewed_by_id: string | null;
+          rules: string | null;
+          rules_message_id: string | null;
+          safe_passage_enabled: boolean;
+          sheriff_role_id: string | null;
+          status: string;
+          text_channel_id: string | null;
+          voice_channel_id: string | null;
+        };
+        Insert: {
+          access_notes?: string | null;
+          archived_at?: string | null;
+          created_at?: string;
+          guild_id: string;
+          id?: never;
+          is_private?: boolean;
+          name: string;
+          purpose: string;
+          request_message_id?: string | null;
+          requested_by_id: string;
+          requested_owner_ids?: string[];
+          reviewed_at?: string | null;
+          reviewed_by_id?: string | null;
+          rules?: string | null;
+          rules_message_id?: string | null;
+          safe_passage_enabled?: boolean;
+          sheriff_role_id?: string | null;
+          status?: string;
+          text_channel_id?: string | null;
+          voice_channel_id?: string | null;
+        };
+        Update: {
+          access_notes?: string | null;
+          archived_at?: string | null;
+          created_at?: string;
+          guild_id?: string;
+          id?: never;
+          is_private?: boolean;
+          name?: string;
+          purpose?: string;
+          request_message_id?: string | null;
+          requested_by_id?: string;
+          requested_owner_ids?: string[];
+          reviewed_at?: string | null;
+          reviewed_by_id?: string | null;
+          rules?: string | null;
+          rules_message_id?: string | null;
+          safe_passage_enabled?: boolean;
+          sheriff_role_id?: string | null;
+          status?: string;
+          text_channel_id?: string | null;
+          voice_channel_id?: string | null;
+        };
+        Relationships: [];
+      };
+      ws_discord_community_members: {
+        Row: {
+          blocked: boolean;
+          community_id: number;
+          invited: boolean;
+          safe_passage: boolean;
+          timeout_until: string | null;
+          updated_at: string;
+          updated_by_id: string | null;
+          user_id: string;
+        };
+        Insert: {
+          blocked?: boolean;
+          community_id: number;
+          invited?: boolean;
+          safe_passage?: boolean;
+          timeout_until?: string | null;
+          updated_at?: string;
+          updated_by_id?: string | null;
+          user_id: string;
+        };
+        Update: {
+          blocked?: boolean;
+          community_id?: number;
+          invited?: boolean;
+          safe_passage?: boolean;
+          timeout_until?: string | null;
+          updated_at?: string;
+          updated_by_id?: string | null;
+          user_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "ws_discord_community_members_community_id_fkey";
+            columns: ["community_id"];
+            isOneToOne: false;
+            referencedRelation: "ws_discord_communities";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
       ws_discord_constants: {
         Row: {
           created_at: string | null;

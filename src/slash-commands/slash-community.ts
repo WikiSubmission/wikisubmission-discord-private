@@ -1,0 +1,255 @@
+import {
+  ActionRowBuilder,
+  ApplicationCommandOptionType,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+} from "discord.js";
+import { WSlashCommand } from "../types/w-slash-command";
+import { authenticateMember } from "../utils/authenticate-member";
+import {
+  COMMUNITY_NAME_MAX_LENGTH,
+  REQUEST_CHANNEL_NAME,
+  autocompleteCommunities,
+  describeChannels,
+  findCommunityByName,
+  insertCommunity,
+  resolveCommunity,
+  updateCommunity,
+} from "../utils/community-channels";
+import { getChannel } from "../utils/get-channel";
+import { logError } from "../utils/log-error";
+
+export default function Command(): WSlashCommand {
+  return {
+    name: "community",
+    description: "Community-run text and voice channels",
+    disabled_in_dm: true,
+    options: [
+      {
+        name: "request",
+        description: "Ask the admins for a community text and voice channel",
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: "name",
+            description: "Channel name (e.g. Virginia Community)",
+            type: ApplicationCommandOptionType.String,
+            required: true,
+            max_length: COMMUNITY_NAME_MAX_LENGTH,
+          },
+          {
+            name: "purpose",
+            description: "What the channels are for",
+            type: ApplicationCommandOptionType.String,
+            required: true,
+            max_length: 500,
+          },
+          {
+            name: "private",
+            description: "Hide the channels from everyone you don't invite",
+            type: ApplicationCommandOptionType.Boolean,
+            required: false,
+          },
+          {
+            name: "co-owner",
+            description: "Another member who will be a sheriff",
+            type: ApplicationCommandOptionType.User,
+            required: false,
+          },
+          {
+            name: "co-owner-2",
+            description: "Another member who will be a sheriff",
+            type: ApplicationCommandOptionType.User,
+            required: false,
+          },
+          {
+            name: "access-requirements",
+            description: "Any specific access needs (e.g. allow safe passage)",
+            type: ApplicationCommandOptionType.String,
+            required: false,
+            max_length: 500,
+          },
+        ],
+      },
+      {
+        name: "info",
+        description: "Show a community's purpose, sheriffs and rules",
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: "community",
+            description: "Which community (defaults to this channel)",
+            type: ApplicationCommandOptionType.String,
+            required: false,
+            autocomplete: true,
+          },
+        ],
+      },
+    ],
+    autocomplete: (interaction) =>
+      autocompleteCommunities(interaction, {
+        statuses: ["active"],
+        sheriffOnly: false,
+      }),
+    execute: async (interaction) => {
+      if (!interaction.isChatInputCommand() || !interaction.guild) return;
+      const guild = interaction.guild;
+
+      try {
+        await interaction.deferReply({ flags: ["Ephemeral"] });
+        const subcommand = interaction.options.getSubcommand();
+
+        if (subcommand === "info") {
+          const community = await resolveCommunity(
+            interaction,
+            interaction.options.getString("community")
+          );
+          if (!community || community.status !== "active") {
+            await interaction.editReply(
+              "Pick a community, or use this command inside a community channel."
+            );
+            return;
+          }
+          const role = community.sheriff_role_id
+            ? await guild.roles.fetch(community.sheriff_role_id)
+            : null;
+          const sheriffs = role?.members.map((m) => `<@${m.id}>`) ?? [];
+          const embed = new EmbedBuilder()
+            .setTitle(community.name)
+            .setDescription(community.purpose)
+            .addFields(
+              { name: "Channels", value: describeChannels(community) },
+              {
+                name: "Access",
+                value: community.is_private
+                  ? "Private (invite only)"
+                  : "Public",
+                inline: true,
+              },
+              {
+                name: "Sheriffs",
+                value: sheriffs.length ? sheriffs.join(", ") : "None",
+                inline: true,
+              }
+            )
+            .setColor("DarkGold");
+          if (community.rules) {
+            embed.addFields({
+              name: "Channel rules",
+              value: community.rules.slice(0, 1024),
+            });
+          }
+          await interaction.editReply({ embeds: [embed] });
+          return;
+        }
+
+        // [Request]
+        if (!authenticateMember(interaction.member, "COMMUNITY_AND_ABOVE")) {
+          await interaction.editReply(
+            "Only members with the Community role can request channels."
+          );
+          return;
+        }
+
+        const name = interaction.options.getString("name", true).trim();
+        const purpose = interaction.options.getString("purpose", true).trim();
+        const isPrivate = interaction.options.getBoolean("private") ?? false;
+        const accessNotes =
+          interaction.options.getString("access-requirements")?.trim() || null;
+        const owners = [
+          interaction.user,
+          interaction.options.getUser("co-owner"),
+          interaction.options.getUser("co-owner-2"),
+        ].filter((u): u is NonNullable<typeof u> => !!u && !u.bot);
+        const ownerIds = [...new Set(owners.map((u) => u.id))];
+
+        if (!name) {
+          await interaction.editReply("The channel name can't be empty.");
+          return;
+        }
+        if (await findCommunityByName(guild.id, name)) {
+          await interaction.editReply(
+            `A community named **${name}** already exists or is waiting for review.`
+          );
+          return;
+        }
+
+        const requestChannel =
+          getChannel(REQUEST_CHANNEL_NAME, "text", guild) ??
+          getChannel("staff-log", "text", guild);
+        if (!requestChannel) {
+          await interaction.editReply(
+            "There's no channel to send requests to. Please let an admin know."
+          );
+          return;
+        }
+
+        const community = await insertCommunity({
+          guild_id: guild.id,
+          name,
+          purpose,
+          access_notes: accessNotes,
+          is_private: isPrivate,
+          status: "pending",
+          requested_by_id: interaction.user.id,
+          requested_owner_ids: ownerIds,
+        });
+
+        const message = await requestChannel.send({
+          embeds: [
+            new EmbedBuilder()
+              .setTitle(`Community request: ${name}`)
+              .setDescription(purpose)
+              .addFields(
+                {
+                  name: "Requested by",
+                  value: `<@${interaction.user.id}>`,
+                  inline: true,
+                },
+                {
+                  name: "Access",
+                  value: isPrivate ? "Private (invite only)" : "Public",
+                  inline: true,
+                },
+                {
+                  name: "Sheriffs",
+                  value: ownerIds.map((id) => `<@${id}>`).join(", "),
+                },
+                {
+                  name: "Access requirements",
+                  value: accessNotes ?? "None",
+                }
+              )
+              .setFooter({ text: `Request #${community.id}` })
+              .setTimestamp(Date.now())
+              .setColor("Gold"),
+          ],
+          components: [
+            new ActionRowBuilder<ButtonBuilder>().addComponents(
+              new ButtonBuilder()
+                .setCustomId(`community-request:approve:${community.id}`)
+                .setLabel("Approve")
+                .setStyle(ButtonStyle.Success),
+              new ButtonBuilder()
+                .setCustomId(`community-request:deny:${community.id}`)
+                .setLabel("Deny")
+                .setStyle(ButtonStyle.Danger)
+            ),
+          ],
+          allowedMentions: { parse: [] },
+        });
+        await updateCommunity(community.id, { request_message_id: message.id });
+
+        await interaction.editReply(
+          `✅ Your request for **${name}** was sent to the admins. You'll get a DM when it's reviewed.`
+        );
+      } catch (error) {
+        logError(error, __filename);
+        await interaction
+          .editReply("`Internal Server Error`")
+          .catch((e) => logError(e, __filename));
+      }
+    },
+  };
+}

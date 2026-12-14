@@ -18,6 +18,7 @@ export function getRole(
   if (context && typeof context !== "string") {
     if (context instanceof Guild) {
       const role = context.roles.cache.find(matches);
+      if (role) return role;
     } else {
       const role = context.guild?.roles.cache.find(matches);
       if (role) return role;

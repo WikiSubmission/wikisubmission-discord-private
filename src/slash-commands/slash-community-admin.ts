@@ -1,0 +1,361 @@
+import {
+  ApplicationCommandOptionType,
+  ChatInputCommandInteraction,
+  EmbedBuilder,
+} from "discord.js";
+import { WSlashCommand } from "../types/w-slash-command";
+import {
+  COMMUNITY_NAME_MAX_LENGTH,
+  Community,
+  archiveCommunity,
+  autocompleteCommunities,
+  describeChannels,
+  findCommunityByName,
+  getCommunityChannels,
+  insertCommunity,
+  lastActivity,
+  listCommunities,
+  logCommunityAction,
+  provisionCommunity,
+  refreshCommunityPermissions,
+  resolveCommunity,
+  restoreCommunity,
+  sheriffRoleName,
+  updateCommunity,
+} from "../utils/community-channels";
+import { DateUtils } from "../utils/date-utils";
+import { logError } from "../utils/log-error";
+
+const communityOption = (statusHint: string) => ({
+  name: "community",
+  description: `The community ${statusHint}`,
+  type: ApplicationCommandOptionType.String as const,
+  required: true,
+  autocomplete: true,
+});
+
+export default function Command(): WSlashCommand {
+  return {
+    name: "community-admin",
+    description: "Create and oversee community channels",
+    access_control: "ADMIN",
+    disabled_in_dm: true,
+    options: [
+      {
+        name: "create",
+        description: "Create a community without a request",
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: "name",
+            description: "Channel name",
+            type: ApplicationCommandOptionType.String,
+            required: true,
+            max_length: COMMUNITY_NAME_MAX_LENGTH,
+          },
+          {
+            name: "purpose",
+            description: "What the channels are for",
+            type: ApplicationCommandOptionType.String,
+            required: true,
+            max_length: 500,
+          },
+          {
+            name: "sheriff",
+            description: "The first sheriff",
+            type: ApplicationCommandOptionType.User,
+            required: true,
+          },
+          {
+            name: "private",
+            description: "Hide the channels from everyone not invited",
+            type: ApplicationCommandOptionType.Boolean,
+            required: false,
+          },
+          {
+            name: "safe-passage",
+            description:
+              "Let sheriffs give jailed members access (default: yes)",
+            type: ApplicationCommandOptionType.Boolean,
+            required: false,
+          },
+        ],
+      },
+      {
+        name: "add-sheriff",
+        description: "Make a member a sheriff of a community",
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          communityOption("to add a sheriff to"),
+          {
+            name: "user",
+            description: "The new sheriff",
+            type: ApplicationCommandOptionType.User,
+            required: true,
+          },
+        ],
+      },
+      {
+        name: "remove-sheriff",
+        description: "Revoke a member's sheriff role",
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          communityOption("to remove a sheriff from"),
+          {
+            name: "user",
+            description: "The sheriff to remove",
+            type: ApplicationCommandOptionType.User,
+            required: true,
+          },
+        ],
+      },
+      {
+        name: "configure",
+        description: "Change a community's privacy or safe passage setting",
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          communityOption("to change"),
+          {
+            name: "private",
+            description: "Hide the channels from everyone not invited",
+            type: ApplicationCommandOptionType.Boolean,
+            required: false,
+          },
+          {
+            name: "safe-passage",
+            description: "Let sheriffs give jailed members access",
+            type: ApplicationCommandOptionType.Boolean,
+            required: false,
+          },
+        ],
+      },
+      {
+        name: "archive",
+        description: "Close a community's channels (they can be restored)",
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          communityOption("to archive"),
+          {
+            name: "reason",
+            description: "Why it's being archived",
+            type: ApplicationCommandOptionType.String,
+            required: false,
+            max_length: 500,
+          },
+        ],
+      },
+      {
+        name: "restore",
+        description: "Reopen an archived community",
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [communityOption("to restore")],
+      },
+      {
+        name: "list",
+        description: "List communities with their last activity",
+        type: ApplicationCommandOptionType.Subcommand,
+      },
+    ],
+    autocomplete: (interaction) =>
+      autocompleteCommunities(interaction, {
+        statuses: ["active", "archived"],
+        sheriffOnly: false,
+      }),
+    execute: async (interaction) => {
+      if (!interaction.isChatInputCommand() || !interaction.guild) return;
+      try {
+        await interaction.deferReply({ flags: ["Ephemeral"] });
+        await run(interaction);
+      } catch (error) {
+        logError(error, __filename);
+        await interaction
+          .editReply(
+            "`Internal Server Error`. Check that the bot can manage roles and channels."
+          )
+          .catch((e) => logError(e, __filename));
+      }
+    },
+  };
+}
+
+async function run(interaction: ChatInputCommandInteraction): Promise<void> {
+  const guild = interaction.guild!;
+  const subcommand = interaction.options.getSubcommand();
+
+  if (subcommand === "create") {
+    const name = interaction.options.getString("name", true).trim();
+    const purpose = interaction.options.getString("purpose", true).trim();
+    const sheriff = interaction.options.getUser("sheriff", true);
+    if (await findCommunityByName(guild.id, name)) {
+      await interaction.editReply(
+        `A community named **${name}** already exists.`
+      );
+      return;
+    }
+    const pending = await insertCommunity({
+      guild_id: guild.id,
+      name,
+      purpose,
+      is_private: interaction.options.getBoolean("private") ?? false,
+      safe_passage_enabled:
+        interaction.options.getBoolean("safe-passage") ?? true,
+      status: "pending",
+      requested_by_id: interaction.user.id,
+      requested_owner_ids: [sheriff.id],
+      reviewed_by_id: interaction.user.id,
+    });
+    let community: Community;
+    try {
+      community = await provisionCommunity(
+        guild,
+        pending,
+        [sheriff.id],
+        interaction.user.id
+      );
+    } catch (error) {
+      await updateCommunity(pending.id, { status: "denied" }).catch(() => null);
+      throw error;
+    }
+    await logCommunityAction(guild, community, {
+      action: "Community created",
+      actor: interaction.user,
+      extra: [{ name: "Channels", value: describeChannels(community) }],
+    });
+    await interaction.editReply(
+      `✅ Created **${name}**: ${describeChannels(community)}. <@${sheriff.id}> is its sheriff.`
+    );
+    return;
+  }
+
+  if (subcommand === "list") {
+    const communities = await listCommunities(guild.id);
+    if (communities.length === 0) {
+      await interaction.editReply("There are no communities yet.");
+      return;
+    }
+    const lines: string[] = [];
+    for (const c of communities) {
+      const { text } = await getCommunityChannels(guild, c);
+      const last = lastActivity(text);
+      const activity = last ? DateUtils.distanceFromNow(last) : "no messages";
+      lines.push(
+        `**${c.name}** · ${c.status}${c.is_private ? " · private" : ""}` +
+          (c.status === "pending"
+            ? ""
+            : ` · ${describeChannels(c)} · last message ${activity}`)
+      );
+    }
+    await interaction.editReply({
+      embeds: [
+        new EmbedBuilder()
+          .setTitle("Communities")
+          .setDescription(lines.join("\n").slice(0, 4000))
+          .setColor("DarkGold"),
+      ],
+    });
+    return;
+  }
+
+  // [Everything below acts on one existing community]
+  const community = await resolveCommunity(
+    interaction,
+    interaction.options.getString("community", true)
+  );
+  if (!community || !["active", "archived"].includes(community.status)) {
+    await interaction.editReply("That community doesn't exist.");
+    return;
+  }
+
+  if (subcommand === "add-sheriff" || subcommand === "remove-sheriff") {
+    const user = interaction.options.getUser("user", true);
+    const member = await guild.members.fetch(user.id).catch(() => null);
+    const role = community.sheriff_role_id
+      ? await guild.roles.fetch(community.sheriff_role_id).catch(() => null)
+      : null;
+    if (!member) {
+      await interaction.editReply("That member isn't in the server.");
+      return;
+    }
+    if (!role) {
+      const recreated = await guild.roles.create({
+        name: sheriffRoleName(community.name),
+        reason: `Recreated sheriff role for ${community.name}`,
+      });
+      const updated = await updateCommunity(community.id, {
+        sheriff_role_id: recreated.id,
+      });
+      await refreshCommunityPermissions(guild, updated);
+      return run(interaction);
+    }
+    if (subcommand === "add-sheriff") {
+      await member.roles.add(role, `Sheriff of ${community.name}`);
+    } else {
+      await member.roles.remove(role, `No longer sheriff of ${community.name}`);
+    }
+    await logCommunityAction(guild, community, {
+      action:
+        subcommand === "add-sheriff" ? "Sheriff added" : "Sheriff removed",
+      actor: interaction.user,
+      target: member,
+    });
+    await interaction.editReply(
+      subcommand === "add-sheriff"
+        ? `✅ <@${user.id}> is now a sheriff of **${community.name}**.`
+        : `✅ <@${user.id}> is no longer a sheriff of **${community.name}**.`
+    );
+    return;
+  }
+
+  if (subcommand === "configure") {
+    const isPrivate = interaction.options.getBoolean("private");
+    const safePassage = interaction.options.getBoolean("safe-passage");
+    if (isPrivate === null && safePassage === null) {
+      await interaction.editReply("Choose at least one setting to change.");
+      return;
+    }
+    const updated = await updateCommunity(community.id, {
+      ...(isPrivate !== null && { is_private: isPrivate }),
+      ...(safePassage !== null && { safe_passage_enabled: safePassage }),
+    });
+    await refreshCommunityPermissions(guild, updated);
+    const summary = `Access: ${updated.is_private ? "private" : "public"} · Safe passage: ${updated.safe_passage_enabled ? "allowed" : "not allowed"}`;
+    await logCommunityAction(guild, updated, {
+      action: "Settings changed",
+      actor: interaction.user,
+      extra: [{ name: "Now", value: summary }],
+    });
+    await interaction.editReply(`✅ Updated **${updated.name}**. ${summary}`);
+    return;
+  }
+
+  if (subcommand === "archive") {
+    if (community.status === "archived") {
+      await interaction.editReply(`**${community.name}** is already archived.`);
+      return;
+    }
+    const reason = interaction.options.getString("reason");
+    await archiveCommunity(guild, community);
+    await logCommunityAction(guild, community, {
+      action: "Community archived",
+      actor: interaction.user,
+      reason,
+    });
+    await interaction.editReply(`✅ Archived **${community.name}**.`);
+    return;
+  }
+
+  if (subcommand === "restore") {
+    if (community.status === "active") {
+      await interaction.editReply(`**${community.name}** is already active.`);
+      return;
+    }
+    const restored = await restoreCommunity(guild, community);
+    await logCommunityAction(guild, restored, {
+      action: "Community restored",
+      actor: interaction.user,
+    });
+    await interaction.editReply(
+      `✅ Restored **${community.name}**: ${describeChannels(restored)}.`
+    );
+  }
+}
