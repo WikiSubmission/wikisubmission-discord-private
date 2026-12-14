@@ -32,7 +32,7 @@ export type CommunityMemberPatch = Partial<
   >
 >;
 
-export const COMMUNITY_CATEGORY_NAME = "Community Channels";
+export const COMMUNITY_CATEGORY_NAME = "Spaces";
 export const ARCHIVE_CATEGORY_NAME = "Archived Communities";
 export const REQUEST_CHANNEL_NAME = "community-requests";
 export const COMMUNITY_NAME_MAX_LENGTH = 40;
@@ -356,6 +356,11 @@ function buildActiveOverwrites(
   }));
 
   if (community.is_private) {
+    // Any role's allow beats the @everyone deny, so the access copied from
+    // the category has to go too. Sheriffs, invited members and the bot are
+    // added below; Administrator still sees everything.
+    const access = combine([P.ViewChannel, P.Connect]);
+    for (const overwrite of list) overwrite.allow &= invert(access);
     mergeOverwrite(list, guild.id, OverwriteType.Role, [], [P.ViewChannel]);
   }
 
