@@ -1,6 +1,5 @@
 import { EmbedBuilder } from "discord.js";
 import { WEventListener } from "../types/w-event-listener";
-import { authenticateMember } from "../utils/authenticate-member";
 import {
   claimPendingRequest,
   describeChannels,
@@ -24,10 +23,23 @@ export default function listener(): WEventListener {
       const guild = interaction.guild;
 
       try {
-        if (!authenticateMember(interaction.member, "ADMIN")) {
+        // Reviewers are members with a role named Admin or Developer.
+        // TEMP(testing): Developer is allowed for testing. Remove it when done.
+        const REVIEWER_ROLES = ["Admin", "Developer"];
+        const member = await guild.members
+          .fetch(interaction.user.id)
+          .catch(() => null);
+        const roleNames = member?.roles.cache.map((r) => r.name) ?? [];
+        const isReviewer = roleNames.some((n) => REVIEWER_ROLES.includes(n));
+
+        if (!isReviewer) {
           await interaction.reply({
-            content: "Only admins can review community requests.",
+            content:
+              "Only admins can review community requests." +
+              // TEMP(testing): show the roles the bot saw. Remove with the block above.
+              `\nRoles the bot sees on you: ${roleNames.filter((n) => n !== "@everyone").join(", ") || "none"}`,
             flags: ["Ephemeral"],
+            allowedMentions: { parse: [] },
           });
           return;
         }
