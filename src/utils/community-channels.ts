@@ -402,7 +402,7 @@ function buildActiveOverwrites(
     }
   }
 
-  return list;
+  return limitToBot(guild, list);
 }
 
 function buildArchivedOverwrites(guild: Guild, kind: ChannelKind): Overwrite[] {
@@ -416,7 +416,30 @@ function buildArchivedOverwrites(guild: Guild, kind: ChannelKind): Overwrite[] {
       kind === "text" ? BOT_TEXT : BOT_VOICE
     );
   }
-  return list;
+  return limitToBot(guild, list);
+}
+
+/**
+ * Discord rejects an overwrite that allows or denies a permission the bot
+ * doesn't hold server-wide, and only lets Administrator bots set Manage
+ * Permissions (ManageRoles) on a channel. Drops those bits so channel setup
+ * still works, and logs what was left out so an admin can grant it to the bot.
+ */
+function limitToBot(guild: Guild, list: Overwrite[]): Overwrite[] {
+  const me = guild.members.me;
+  if (!me || me.permissions.has(P.Administrator)) return list;
+  const held = me.permissions.bitfield & invert(P.ManageRoles);
+  let dropped = NONE;
+  const limited = list.map((o) => {
+    dropped |= (o.allow | o.deny) & invert(held);
+    return { ...o, allow: o.allow & held, deny: o.deny & held };
+  });
+  if (dropped !== NONE) {
+    console.warn(
+      `[community-channels] The bot lacks these permissions, so they were left out of channel overwrites: ${new PermissionsBitField(dropped).toArray().join(", ")}`
+    );
+  }
+  return limited;
 }
 
 // [Discord resources]
@@ -651,7 +674,8 @@ export async function applyMemberAccess(
     if (!channel) continue;
     const overwrite = memberOverwrite(next, kind);
     if (overwrite) {
-      await channel.permissionOverwrites.create(userId, toOptions(overwrite), {
+      const [limited] = limitToBot(guild, [overwrite]);
+      await channel.permissionOverwrites.create(userId, toOptions(limited), {
         type: OverwriteType.Member,
         reason: `Community access updated by ${actorId ?? "system"}`,
       });
