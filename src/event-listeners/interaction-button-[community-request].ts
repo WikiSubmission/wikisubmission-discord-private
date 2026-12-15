@@ -1,6 +1,7 @@
 import { EmbedBuilder } from "discord.js";
 import { WEventListener } from "../types/w-event-listener";
 import {
+  COMMUNITY_REVIEWER_ROLES,
   claimPendingRequest,
   describeChannels,
   logCommunityAction,
@@ -23,14 +24,11 @@ export default function listener(): WEventListener {
       const guild = interaction.guild;
 
       try {
-        // Reviewers are members with a role named Admin or Developer.
-        // TEMP(testing): Developer is allowed for testing. Remove it when done.
-        const REVIEWER_ROLES = ["Admin", "Developer"];
         const member = await guild.members
           .fetch(interaction.user.id)
           .catch(() => null);
         const roleNames = member?.roles.cache.map((r) => r.name) ?? [];
-        const isReviewer = roleNames.some((n) => REVIEWER_ROLES.includes(n));
+        const isReviewer = roleNames.some((n) => COMMUNITY_REVIEWER_ROLES.includes(n));
 
         if (!isReviewer) {
           await interaction.reply({

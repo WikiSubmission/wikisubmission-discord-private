@@ -36,6 +36,9 @@ export const COMMUNITY_CATEGORY_NAME = "Spaces";
 export const ARCHIVE_CATEGORY_NAME = "Archived Communities";
 export const REQUEST_CHANNEL_NAME = "community-requests";
 export const COMMUNITY_NAME_MAX_LENGTH = 40;
+// Role names allowed to review requests and run /community-admin.
+// TEMP(testing): Developer is allowed for testing. Remove it when done.
+export const COMMUNITY_REVIEWER_ROLES = ["Admin", "Developer"];
 
 const P = PermissionFlagsBits;
 const NONE = BigInt(0);

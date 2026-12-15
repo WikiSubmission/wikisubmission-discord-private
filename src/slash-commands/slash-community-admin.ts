@@ -6,6 +6,7 @@ import {
 import { WSlashCommand } from "../types/w-slash-command";
 import {
   COMMUNITY_NAME_MAX_LENGTH,
+  COMMUNITY_REVIEWER_ROLES,
   Community,
   archiveCommunity,
   autocompleteCommunities,
@@ -38,7 +39,7 @@ export default function Command(): WSlashCommand {
   return {
     name: "community-admin",
     description: "Create and oversee community channels",
-    access_control: "ADMIN",
+    access_control: COMMUNITY_REVIEWER_ROLES,
     disabled_in_dm: true,
     options: [
       {
