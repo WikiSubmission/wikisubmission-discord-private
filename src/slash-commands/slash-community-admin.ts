@@ -10,6 +10,7 @@ import {
   Community,
   archiveCommunity,
   autocompleteCommunities,
+  deleteCommunity,
   describeChannels,
   findCommunityByName,
   getCommunityChannels,
@@ -156,10 +157,26 @@ export default function Command(): WSlashCommand {
         description: "List communities with their last activity",
         type: ApplicationCommandOptionType.Subcommand,
       },
+      {
+        name: "delete",
+        description:
+          "Permanently delete a community: its channels, roles and settings",
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          communityOption("to delete"),
+          {
+            name: "confirm",
+            description: "Set to True to confirm. This can't be undone.",
+            type: ApplicationCommandOptionType.Boolean,
+            required: true,
+          },
+        ],
+      },
     ],
     autocomplete: (interaction) =>
       autocompleteCommunities(interaction, {
-        statuses: ["active", "archived"],
+        // Pending requests show up too, so they can be deleted.
+        statuses: ["active", "archived", "pending"],
         sheriffOnly: false,
       }),
     execute: async (interaction) => {
@@ -286,6 +303,35 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
     interaction,
     interaction.options.getString("community", true)
   );
+  if (subcommand === "delete") {
+    if (!community) {
+      log.warn(scope, "Rejected: community not found", base);
+      await interaction.editReply("That community doesn't exist.");
+      return;
+    }
+    if (!interaction.options.getBoolean("confirm", true)) {
+      log.warn(scope, "Rejected: not confirmed", { ...base, community: community.id });
+      await interaction.editReply(
+        `Nothing was deleted. Run it again with \`confirm: True\` to delete **${community.name}**.`
+      );
+      return;
+    }
+    // Log first: the staff log embed needs the community's details.
+    await logCommunityAction(guild, community, {
+      action: "Community deleted",
+      actor: interaction.user,
+      extra: [
+        { name: "Status", value: community.status },
+        { name: "Channels", value: describeChannels(community) },
+      ],
+    });
+    const removed = await deleteCommunity(guild, community);
+    await interaction.editReply(
+      `✅ Deleted **${community.name}**${removed.length ? ` (${removed.join(", ")})` : ""}.`
+    );
+    return;
+  }
+
   if (!community || !["active", "archived"].includes(community.status)) {
     log.warn(scope, "Rejected: community not found or not active/archived", {
       ...base,

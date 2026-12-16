@@ -1107,6 +1107,64 @@ export async function restoreCommunity(
   return updated;
 }
 
+/**
+ * Permanently removes a community: its channels, its roles and its database
+ * row (member state goes with it). Discord pieces go first, so a failure
+ * leaves the row in place and the command can simply be run again.
+ */
+export async function deleteCommunity(
+  guild: Guild,
+  community: Community
+): Promise<string[]> {
+  const scope = "delete";
+  const base = { community: community.id, name: community.name };
+  log.info(scope, "Deleting community", { ...base, status: community.status });
+  const reason = `Community deleted: ${community.name}`;
+  const removed: string[] = [];
+
+  const channels = await getCommunityChannels(guild, community);
+  // Children first, so the category is empty when it goes.
+  const targets: [GuildBasedChannel | null, string][] = [
+    [channels.text, "text channel"],
+    [channels.voice, "voice channel"],
+  ];
+  for (const [channel, label] of targets) {
+    if (!channel) continue;
+    await log.step(scope, `Delete ${label}`, { ...base, channel: channel.id }, () =>
+      channel.delete(reason).then(() => undefined)
+    );
+    removed.push(label);
+  }
+
+  for (const [roleId, label] of [
+    [community.sheriff_role_id, "sheriff role"],
+  ] as const) {
+    if (!roleId) continue;
+    const role = await guild.roles.fetch(roleId).catch(() => null);
+    if (!role) {
+      log.info(scope, `No ${label} to delete`, { ...base, role: roleId });
+      continue;
+    }
+    await log.step(scope, `Delete ${label}`, { ...base, role: role.id }, () =>
+      role.delete(reason)
+    );
+    removed.push(label);
+  }
+
+  // Stop any channel timeout timers before their rows disappear.
+  for (const state of await getMemberStates(community.id)) {
+    if (state.timeout_until) {
+      scheduleTimeoutExpiry(guild, community.id, state.user_id, null);
+    }
+  }
+
+  await dbStep("deleteCommunity", base, () =>
+    db().from("ws_discord_communities").delete().eq("id", community.id)
+  );
+  log.info(scope, "Deleted community", { ...base, removed });
+  return removed;
+}
+
 // [Authorization]
 
 export function isSheriff(member: GuildMember, community: Community): boolean {
