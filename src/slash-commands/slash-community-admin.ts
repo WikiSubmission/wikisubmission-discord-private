@@ -20,8 +20,10 @@ import {
   provisionCommunity,
   refreshCommunityPermissions,
   resolveCommunity,
+  ensureMemberRole,
+  formatColor,
+  recreateSheriffRole,
   restoreCommunity,
-  sheriffRoleName,
   updateCommunity,
 } from "../utils/community-channels";
 import { communityLog as log, interactionFields } from "../utils/community-log";
@@ -264,7 +266,7 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
       const last = lastActivity(text);
       const activity = last ? DateUtils.distanceFromNow(last) : "no messages";
       lines.push(
-        `**${c.name}** · ${c.status}${c.is_private ? " · private" : ""}` +
+        `**${c.name}** · ${c.status}${c.is_private ? " · private" : ""}${c.color !== null ? ` · ${formatColor(c.color)}` : ""}` +
           (c.status === "pending"
             ? ""
             : ` · ${describeChannels(c)} · last message ${activity}`)
@@ -297,6 +299,13 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
   }
 
   if (subcommand === "add-sheriff" || subcommand === "remove-sheriff") {
+    if (community.status !== "active") {
+      log.warn(scope, "Rejected: community archived", { ...base, community: community.id });
+      await interaction.editReply(
+        `**${community.name}** is archived. Restore it first; its sheriffs come back with it.`
+      );
+      return;
+    }
     const user = interaction.options.getUser("user", true);
     const member = await guild.members.fetch(user.id).catch(() => null);
     const role = community.sheriff_role_id
@@ -316,19 +325,7 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
       return;
     }
     if (!role) {
-      log.warn(scope, "Sheriff role missing; recreating", {
-        ...base,
-        community: community.id,
-        oldRole: community.sheriff_role_id,
-      });
-      const recreated = await guild.roles.create({
-        name: sheriffRoleName(community.name),
-        reason: `Recreated sheriff role for ${community.name}`,
-      });
-      const updated = await updateCommunity(community.id, {
-        sheriff_role_id: recreated.id,
-      });
-      await refreshCommunityPermissions(guild, updated);
+      await recreateSheriffRole(guild, community);
       return run(interaction);
     }
     await log.step(
@@ -362,10 +359,14 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
       await interaction.editReply("Choose at least one setting to change.");
       return;
     }
-    const updated = await updateCommunity(community.id, {
+    let updated = await updateCommunity(community.id, {
       ...(isPrivate !== null && { is_private: isPrivate }),
       ...(safePassage !== null && { safe_passage_enabled: safePassage }),
     });
+    // A private community needs its member role so sheriffs can invite people.
+    if (updated.is_private) {
+      updated = (await ensureMemberRole(guild, updated)).community;
+    }
     await refreshCommunityPermissions(guild, updated);
     const summary = `Access: ${updated.is_private ? "private" : "public"} · Safe passage: ${updated.safe_passage_enabled ? "allowed" : "not allowed"}`;
     await logCommunityAction(guild, updated, {
@@ -390,7 +391,9 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
       actor: interaction.user,
       reason,
     });
-    await interaction.editReply(`✅ Archived **${community.name}**.`);
+    await interaction.editReply(
+      `✅ Archived **${community.name}**. Its sheriff role was removed and will be given back to its sheriffs on restore.`
+    );
     return;
   }
 
