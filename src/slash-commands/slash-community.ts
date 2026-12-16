@@ -13,6 +13,7 @@ import {
   autocompleteCommunities,
   describeChannels,
   findCommunityByName,
+  formatColor,
   insertCommunity,
   resolveCommunity,
   updateCommunity,
@@ -33,7 +34,7 @@ export default function Command(): WSlashCommand {
         options: [
           {
             name: "name",
-            description: "Channel name (e.g. Virginia Community)",
+            description: "Community name, used for its category (e.g. Virginia Community)",
             type: ApplicationCommandOptionType.String,
             required: true,
             max_length: COMMUNITY_NAME_MAX_LENGTH,
@@ -47,7 +48,8 @@ export default function Command(): WSlashCommand {
           },
           {
             name: "private",
-            description: "Hide the channels from everyone you don't invite",
+            description:
+              "Invite only: sheriffs give people the community's role to let them in",
             type: ApplicationCommandOptionType.Boolean,
             required: false,
           },
@@ -151,9 +153,14 @@ export default function Command(): WSlashCommand {
                 name: "Sheriffs",
                 value: sheriffs.length ? sheriffs.join(", ") : "None",
                 inline: true,
+              },
+              {
+                name: "Color",
+                value: formatColor(community.color),
+                inline: true,
               }
             )
-            .setColor("DarkGold");
+            .setColor(community.color ?? "DarkGold");
           if (community.rules) {
             embed.addFields({
               name: "Channel rules",

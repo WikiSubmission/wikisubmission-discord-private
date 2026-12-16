@@ -5,12 +5,14 @@ import {
   EmbedBuilder,
   Guild,
   GuildBasedChannel,
+  GuildChannel,
   GuildMember,
   Interaction,
   OverwriteType,
   PermissionFlagsBits,
   PermissionOverwriteOptions,
   PermissionsBitField,
+  Role,
   SnowflakeUtil,
   TextChannel,
   VoiceChannel,
@@ -32,8 +34,12 @@ export type CommunityMemberPatch = Partial<
   >
 >;
 
-export const COMMUNITY_CATEGORY_NAME = "Spaces";
-export const ARCHIVE_CATEGORY_NAME = "Archived Communities";
+// Optional: if a category with this name exists, its permission overwrites are
+// the baseline copied into every community, and new communities go below it.
+export const COMMUNITY_TEMPLATE_CATEGORY_NAME = "Spaces";
+export const TEXT_CHANNEL_NAME = "chat";
+export const VOICE_CHANNEL_NAME = "Voice";
+export const ARCHIVED_SUFFIX = " (archived)";
 export const REQUEST_CHANNEL_NAME = "community-requests";
 export const COMMUNITY_NAME_MAX_LENGTH = 40;
 // Role names allowed to review requests and run /community-admin.
@@ -113,7 +119,7 @@ const TIMEOUT_VOICE = [
 ];
 const BLOCKED = [P.ViewChannel, P.Connect, P.SendMessages];
 
-type ChannelKind = "text" | "voice";
+type ChannelKind = "category" | "text" | "voice";
 type Overwrite = {
   id: string;
   type: OverwriteType;
@@ -357,7 +363,6 @@ function isTimedOut(state: Pick<CommunityMember, "timeout_until">): boolean {
 function isEmptyState(state: CommunityMember): boolean {
   return (
     !state.blocked &&
-    !state.invited &&
     !state.safe_passage &&
     !isTimedOut(state)
   );
@@ -365,13 +370,28 @@ function isEmptyState(state: CommunityMember): boolean {
 
 // [Permission building]
 
+/** Picks the text set, the voice set, or both for the category. */
+function forKind(kind: ChannelKind, text: bigint[], voice: bigint[]): bigint[] {
+  if (kind === "text") return text;
+  if (kind === "voice") return voice;
+  return [...new Set([...text, ...voice])];
+}
+
+/**
+ * Builds one member's overwrite from their stored state. `jailedWithRole`
+ * marks a jailed member who holds the community's member or sheriff role:
+ * a role allow beats the Jail role's deny on Discord, so they get a
+ * member-level deny unless a sheriff gave them safe passage.
+ */
 function memberOverwrite(
-  state: CommunityMember,
-  kind: ChannelKind
+  state: CommunityMember | null,
+  userId: string,
+  kind: ChannelKind,
+  jailedWithRole = false
 ): Overwrite | null {
-  if (state.blocked) {
+  if (state?.blocked) {
     return {
-      id: state.user_id,
+      id: userId,
       type: OverwriteType.Member,
       allow: NONE,
       deny: combine(BLOCKED),
@@ -380,19 +400,19 @@ function memberOverwrite(
 
   let allow = NONE;
   let deny = NONE;
-  if (state.invited || state.safe_passage) {
-    allow |= combine(kind === "text" ? ACCESS_TEXT : ACCESS_VOICE);
+  if (state?.safe_passage) {
+    allow |= combine(forKind(kind, ACCESS_TEXT, ACCESS_VOICE));
+    allow |= combine(forKind(kind, PARTICIPATE_TEXT, PARTICIPATE_VOICE));
+  } else if (jailedWithRole) {
+    deny |= combine([P.ViewChannel, P.Connect]);
   }
-  if (state.safe_passage) {
-    allow |= combine(kind === "text" ? PARTICIPATE_TEXT : PARTICIPATE_VOICE);
-  }
-  if (isTimedOut(state)) {
-    deny = combine(kind === "text" ? TIMEOUT_TEXT : TIMEOUT_VOICE);
+  if (state && isTimedOut(state)) {
+    deny |= combine(forKind(kind, TIMEOUT_TEXT, TIMEOUT_VOICE));
     allow &= invert(deny);
   }
 
   if (allow === NONE && deny === NONE) return null;
-  return { id: state.user_id, type: OverwriteType.Member, allow, deny };
+  return { id: userId, type: OverwriteType.Member, allow, deny };
 }
 
 function toOptions(overwrite: Overwrite): PermissionOverwriteOptions {
@@ -406,28 +426,63 @@ function toOptions(overwrite: Overwrite): PermissionOverwriteOptions {
   return options;
 }
 
+/** The optional category admins use to set the baseline for every community. */
+function getTemplateCategory(guild: Guild): CategoryChannel | null {
+  return (
+    guild.channels.cache.find(
+      (c): c is CategoryChannel =>
+        c.type === ChannelType.GuildCategory &&
+        c.name === COMMUNITY_TEMPLATE_CATEGORY_NAME
+    ) ?? null
+  );
+}
+
+/** Jailed members who hold this community's member or sheriff role. */
+function jailedRoleHolders(guild: Guild, community: Community): Set<string> {
+  const jail = getRole("Jail", guild);
+  const roleIds = [community.member_role_id, community.sheriff_role_id].filter(
+    (id): id is string => !!id
+  );
+  const result = new Set<string>();
+  if (!jail || roleIds.length === 0) return result;
+  for (const member of jail.members.values()) {
+    if (roleIds.some((id) => member.roles.cache.has(id))) result.add(member.id);
+  }
+  return result;
+}
+
 function buildActiveOverwrites(
   guild: Guild,
   community: Community,
   kind: ChannelKind,
-  category: CategoryChannel,
   members: CommunityMember[]
 ): Overwrite[] {
-  // Start from the category, so admins set the server-wide baseline there.
-  const list: Overwrite[] = category.permissionOverwrites.cache.map((o) => ({
-    id: o.id,
-    type: o.type,
-    allow: o.allow.bitfield,
-    deny: o.deny.bitfield,
-  }));
+  // Start from the template category, if there is one, so admins can set the
+  // server-wide baseline for every community in one place.
+  const template = getTemplateCategory(guild);
+  const list: Overwrite[] =
+    template?.permissionOverwrites.cache.map((o) => ({
+      id: o.id,
+      type: o.type,
+      allow: o.allow.bitfield,
+      deny: o.deny.bitfield,
+    })) ?? [];
 
   if (community.is_private) {
     // Any role's allow beats the @everyone deny, so the access copied from
-    // the category has to go too. Sheriffs, invited members and the bot are
+    // the template has to go too. The member role, sheriffs and the bot are
     // added below; Administrator still sees everything.
     const access = combine([P.ViewChannel, P.Connect]);
     for (const overwrite of list) overwrite.allow &= invert(access);
     mergeOverwrite(list, guild.id, OverwriteType.Role, [], [P.ViewChannel]);
+    if (community.member_role_id) {
+      mergeOverwrite(
+        list,
+        community.member_role_id,
+        OverwriteType.Role,
+        forKind(kind, ACCESS_TEXT, ACCESS_VOICE)
+      );
+    }
   }
 
   // Jailed and unverified members stay out unless given safe passage.
@@ -442,7 +497,7 @@ function buildActiveOverwrites(
       list,
       community.sheriff_role_id,
       OverwriteType.Role,
-      kind === "text" ? SHERIFF_TEXT : SHERIFF_VOICE
+      forKind(kind, SHERIFF_TEXT, SHERIFF_VOICE)
     );
   }
 
@@ -451,12 +506,19 @@ function buildActiveOverwrites(
       list,
       guild.members.me.id,
       OverwriteType.Member,
-      kind === "text" ? BOT_TEXT : BOT_VOICE
+      forKind(kind, BOT_TEXT, BOT_VOICE)
     );
   }
 
-  for (const state of members) {
-    const overwrite = memberOverwrite(state, kind);
+  const states = new Map(members.map((s) => [s.user_id, s]));
+  const jailed = jailedRoleHolders(guild, community);
+  for (const userId of new Set([...states.keys(), ...jailed])) {
+    const overwrite = memberOverwrite(
+      states.get(userId) ?? null,
+      userId,
+      kind,
+      jailed.has(userId)
+    );
     if (overwrite) {
       // Member state replaces anything inherited for that member.
       const index = list.findIndex((o) => o.id === overwrite.id);
@@ -470,8 +532,11 @@ function buildActiveOverwrites(
     community: community.id,
     kind,
     private: community.is_private,
+    template: template?.id ?? null,
     sheriffRole: community.sheriff_role_id,
+    memberRole: community.member_role_id,
     memberStates: members.length,
+    jailedRoleHolders: [...jailed],
     overwrites: describeOverwrites(guild, limited),
   });
   return limited;
@@ -500,7 +565,7 @@ function buildArchivedOverwrites(guild: Guild, kind: ChannelKind): Overwrite[] {
       list,
       guild.members.me.id,
       OverwriteType.Member,
-      kind === "text" ? BOT_TEXT : BOT_VOICE
+      forKind(kind, BOT_TEXT, BOT_VOICE)
     );
   }
   const limited = limitToBot(guild, list);
@@ -556,74 +621,53 @@ function limitToBot(guild: Guild, list: Overwrite[]): Overwrite[] {
 
 // [Discord resources]
 
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 /**
- * Checks the bot can create and edit channels in a category before any
- * Discord call is made, so a missing permission shows up as one clear log
- * line and error instead of a bare 403 halfway through setup.
+ * Checks the bot holds what a setup step needs before any Discord call is
+ * made, so a missing permission shows up as one clear log line and error
+ * instead of a bare 403 halfway through.
  */
-function assertBotCanManage(
+function assertBotCan(
   guild: Guild,
-  category: CategoryChannel,
-  scope: string
+  scope: string,
+  needs: { serverWide: bigint[]; inChannel?: GuildChannel | null }
 ): void {
   const me = guild.members.me;
   if (!me) throw new Error("The bot's own member isn't cached in this server.");
-  const inCategory = category.permissionsFor(me);
-  const required = [
-    ["ManageChannels (in category)", inCategory.has(P.ManageChannels)],
-    ["ViewChannel (in category)", inCategory.has(P.ViewChannel)],
-    ["ManageRoles (server-wide)", me.permissions.has(P.ManageRoles)],
-  ] as const;
-  const missing = required.filter(([, ok]) => !ok).map(([name]) => name);
+  const missing: string[] = [];
+  for (const bit of needs.serverWide) {
+    if (!me.permissions.has(bit)) {
+      missing.push(`${new PermissionsBitField(bit).toArray()[0]} (server-wide)`);
+    }
+  }
+  const inChannel = needs.inChannel?.permissionsFor(me) ?? null;
+  if (needs.inChannel && !inChannel?.has(P.ManageChannels)) {
+    missing.push(`ManageChannels (in "${needs.inChannel.name}")`);
+  }
   log.info(scope, "Bot permission check", {
     guild: guild.id,
-    category: category.id,
-    categoryName: category.name,
     botRoles: me.roles.cache.map((r) => r.name),
     serverWide: me.permissions.toArray(),
-    inCategory: inCategory.toArray(),
+    channel: needs.inChannel?.id,
+    inChannel: inChannel?.toArray(),
     missing,
   });
   if (missing.length) {
     throw new Error(
-      `The bot is missing permissions: ${missing.join(", ")}. Grant them to the bot's role (or on the "${category.name}" category).`
+      `The bot is missing permissions: ${missing.join(", ")}. Grant them to the bot's role.`
     );
   }
-}
-
-async function getOrCreateCategory(
-  guild: Guild,
-  name: string
-): Promise<CategoryChannel> {
-  const existing = guild.channels.cache.find(
-    (c): c is CategoryChannel =>
-      c.type === ChannelType.GuildCategory && c.name === name
-  );
-  if (existing) {
-    log.info("discord", "Using existing category", {
-      name,
-      category: existing.id,
-    });
-    return existing;
-  }
-  return log.step(
-    "discord",
-    "Create category",
-    { guild: guild.id, name },
-    () =>
-      guild.channels.create({
-        name,
-        type: ChannelType.GuildCategory,
-        reason: "Community channels",
-      }),
-    (c) => ({ category: c.id })
-  );
 }
 
 export async function getCommunityChannels(
   guild: Guild,
   community: Community
-): Promise<{ text: TextChannel | null; voice: VoiceChannel | null }> {
+): Promise<{
+  category: CategoryChannel | null;
+  text: TextChannel | null;
+  voice: VoiceChannel | null;
+}> {
   const fetchChannel = async (id: string | null, kind: ChannelKind) => {
     if (!id) return null;
     return guild.channels.fetch(id).catch((e) => {
@@ -631,54 +675,200 @@ export async function getCommunityChannels(
         community: community.id,
         kind,
         channel: id,
-        error: e instanceof Error ? e.message : String(e),
+        error: errorText(e),
       });
       return null;
     });
   };
+  const category = await fetchChannel(community.category_id, "category");
   const text = await fetchChannel(community.text_channel_id, "text");
   const voice = await fetchChannel(community.voice_channel_id, "voice");
   const result = {
+    category: category?.type === ChannelType.GuildCategory ? category : null,
     text: text?.type === ChannelType.GuildText ? text : null,
     voice: voice?.type === ChannelType.GuildVoice ? voice : null,
   };
   if (
+    (community.category_id && !result.category) ||
     (community.text_channel_id && !result.text) ||
     (community.voice_channel_id && !result.voice)
   ) {
     log.warn("discord", "Community channel missing or wrong type", {
       community: community.id,
+      categoryId: community.category_id,
+      categoryFound: !!result.category,
       textId: community.text_channel_id,
       textFound: !!result.text,
-      textType: text?.type,
       voiceId: community.voice_channel_id,
       voiceFound: !!result.voice,
-      voiceType: voice?.type,
     });
   }
   return result;
-}
-
-export function toTextChannelName(name: string): string {
-  return (
-    name
-      .toLowerCase()
-      .normalize("NFKD")
-      .replace(/[^\p{L}\p{N}\s-]/gu, "")
-      .trim()
-      .replace(/[\s-]+/g, "-")
-      .slice(0, 90) || "community"
-  );
 }
 
 export function sheriffRoleName(name: string): string {
   return `Sheriff: ${name}`.slice(0, 100);
 }
 
+export function memberRoleName(name: string): string {
+  return name.slice(0, 100);
+}
+
+// [Colors]
+
+// Well-spread starting colors; random ones are used once these run out.
+const PALETTE = [
+  0xe74c3c, 0x3498db, 0x2ecc71, 0xf1c40f, 0x9b59b6, 0x1abc9c, 0xe67e22,
+  0xe91e63, 0x00bcd4, 0x8bc34a, 0xff5722, 0x3f51b5, 0xcddc39, 0x795548,
+  0x607d8b, 0xffc107, 0x673ab7, 0x009688, 0xff9800, 0x4caf50,
+];
+// How far apart (in RGB) two community colors must be to tell them apart.
+const MIN_COLOR_DISTANCE = 40;
+
+function colorDistance(a: number, b: number): number {
+  const dr = ((a >> 16) & 255) - ((b >> 16) & 255);
+  const dg = ((a >> 8) & 255) - ((b >> 8) & 255);
+  const db = (a & 255) - (b & 255);
+  return Math.sqrt(dr * dr + dg * dg + db * db);
+}
+
+export function formatColor(color: number | null): string {
+  return color === null
+    ? "none"
+    : `#${color.toString(16).padStart(6, "0").toUpperCase()}`;
+}
+
+/** Parses "#1ABC9C", "1abc9c" or "#abc". Returns null if it isn't a color. */
+export function parseColor(input: string): number | null {
+  let hex = input.trim().replace(/^#/, "");
+  if (/^[0-9a-f]{3}$/i.test(hex)) {
+    hex = hex
+      .split("")
+      .map((c) => c + c)
+      .join("");
+  }
+  return /^[0-9a-f]{6}$/i.test(hex) ? parseInt(hex, 16) : null;
+}
+
+async function usedColors(
+  guildId: string,
+  exceptId?: number
+): Promise<Community[]> {
+  const communities = await listCommunities(guildId, ["active", "archived"]);
+  return communities.filter((c) => c.color !== null && c.id !== exceptId);
+}
+
+/** Picks a color no other community in the server is close to. */
+export async function pickCommunityColor(
+  guildId: string,
+  exceptId?: number
+): Promise<number> {
+  const used = (await usedColors(guildId, exceptId)).map((c) => c.color!);
+  const minDistance = (color: number) =>
+    used.length ? Math.min(...used.map((u) => colorDistance(color, u))) : 999;
+
+  const fromPalette = PALETTE.find((c) => minDistance(c) >= MIN_COLOR_DISTANCE);
+  let picked = fromPalette;
+  if (picked === undefined) {
+    // Keep the random candidate farthest from every used color.
+    let best = 0;
+    let bestDistance = -1;
+    for (let i = 0; i < 200; i++) {
+      const candidate = Math.floor(Math.random() * 0xffffff);
+      const d = minDistance(candidate);
+      if (d > bestDistance) {
+        best = candidate;
+        bestDistance = d;
+      }
+    }
+    picked = best;
+  }
+  log.info("color", "Picked community color", {
+    guild: guildId,
+    color: formatColor(picked),
+    fromPalette: fromPalette !== undefined,
+    used: used.map(formatColor),
+  });
+  return picked;
+}
+
+/** Returns the community whose color is too close to this one, if any. */
+export async function findColorClash(
+  guildId: string,
+  color: number,
+  exceptId: number
+): Promise<Community | null> {
+  const clash =
+    (await usedColors(guildId, exceptId)).find(
+      (c) => colorDistance(c.color!, color) < MIN_COLOR_DISTANCE
+    ) ?? null;
+  log.info("color", "Checked color clash", {
+    guild: guildId,
+    color: formatColor(color),
+    community: exceptId,
+    clash: clash ? `${clash.id}:${clash.name}:${formatColor(clash.color)}` : null,
+  });
+  return clash;
+}
+
+async function createCommunityRole(
+  guild: Guild,
+  community: Community,
+  kind: "sheriff" | "member",
+  color: number | null
+): Promise<Role> {
+  const name =
+    kind === "sheriff"
+      ? sheriffRoleName(community.name)
+      : memberRoleName(community.name);
+  return log.step(
+    "discord",
+    `Create ${kind} role`,
+    { community: community.id, roleName: name, color: formatColor(color) },
+    () =>
+      guild.roles.create({
+        name,
+        ...(color !== null && { colors: { primaryColor: color } }),
+        mentionable: false,
+        hoist: false,
+        reason: `Community ${kind} role: ${community.name}`,
+      }),
+    (r) => ({ role: r.id })
+  );
+}
+
+/** Changes a community's color and recolors its roles. */
+export async function setCommunityColor(
+  guild: Guild,
+  community: Community,
+  color: number
+): Promise<Community> {
+  const scope = "color";
+  const base = { community: community.id, color: formatColor(color) };
+  log.info(scope, "Changing community color", {
+    ...base,
+    previous: formatColor(community.color),
+  });
+  const updated = await updateCommunity(community.id, { color });
+  for (const roleId of [community.sheriff_role_id, community.member_role_id]) {
+    if (!roleId) continue;
+    const role = await guild.roles.fetch(roleId).catch(() => null);
+    if (!role) {
+      log.warn(scope, "Role missing; not recolored", { ...base, role: roleId });
+      continue;
+    }
+    await log.step(scope, "Recolor role", { ...base, role: role.id }, () =>
+      role.setColors({ primaryColor: color }, `Community color changed`)
+    );
+  }
+  return updated;
+}
+
 /**
- * Creates the Sheriff role and both channels for a community, assigns the
- * owners, and marks the row active. Rolls back any Discord resources it made
- * if a later step fails.
+ * Creates the sheriff role, the member role for a private community, and the
+ * community's own category with a text and a voice channel inside. Assigns
+ * the owners and marks the row active. Rolls back any Discord resources it
+ * made if a later step fails.
  */
 export async function provisionCommunity(
   guild: Guild,
@@ -694,50 +884,103 @@ export async function provisionCommunity(
     private: community.is_private,
     owners: ownerIds,
     reviewer: reviewerId,
-    botPermissions: guild.members.me?.permissions.toArray(),
   });
+  // Categories have no parent, so creating one needs Manage Channels
+  // server-wide, not just on a category.
+  assertBotCan(guild, scope, { serverWide: [P.ManageChannels, P.ManageRoles] });
+
   const created: {
     label: string;
     id: string;
     delete: (reason?: string) => Promise<unknown>;
   }[] = [];
   try {
-    const category = await getOrCreateCategory(guild, COMMUNITY_CATEGORY_NAME);
-    assertBotCanManage(guild, category, scope);
-    const role = await log.step(
-      scope,
-      "Create sheriff role",
-      { ...base, roleName: sheriffRoleName(community.name) },
-      () =>
-        guild.roles.create({
-          name: sheriffRoleName(community.name),
-          mentionable: false,
-          hoist: false,
-          reason: `Community channels: ${community.name}`,
-        }),
-      (r) => ({ role: r.id })
-    );
-    created.push({ label: "role", id: role.id, delete: (r) => role.delete(r) });
+    const color =
+      community.color ?? (await pickCommunityColor(guild.id, community.id));
 
-    const draft: Community = { ...community, sheriff_role_id: role.id };
-    const text = await log.step(
+    const sheriffRole = await createCommunityRole(
+      guild,
+      community,
+      "sheriff",
+      color
+    );
+    created.push({
+      label: "sheriff role",
+      id: sheriffRole.id,
+      delete: (r) => sheriffRole.delete(r),
+    });
+    let memberRole: Role | null = null;
+    if (community.is_private) {
+      memberRole = await createCommunityRole(guild, community, "member", color);
+      const role = memberRole;
+      created.push({
+        label: "member role",
+        id: role.id,
+        delete: (r) => role.delete(r),
+      });
+    }
+
+    const draft: Community = {
+      ...community,
+      color,
+      sheriff_role_id: sheriffRole.id,
+      member_role_id: memberRole?.id ?? null,
+    };
+    const reason = `Community channels: ${community.name}`;
+    const template = getTemplateCategory(guild);
+
+    const category = await log.step(
       scope,
-      "Create text channel",
-      { ...base, channelName: toTextChannelName(community.name) },
+      "Create category",
+      { ...base, template: template?.id ?? null },
       () =>
         guild.channels.create({
-          name: toTextChannelName(community.name),
-          type: ChannelType.GuildText,
-          parent: category,
-          topic: community.purpose.slice(0, 1024),
+          name: community.name.slice(0, 100),
+          type: ChannelType.GuildCategory,
           permissionOverwrites: buildActiveOverwrites(
             guild,
             draft,
-            "text",
-            category,
+            "category",
             []
           ),
-          reason: `Community channels: ${community.name}`,
+          reason,
+        }),
+      (c) => ({ category: c.id })
+    );
+    created.push({
+      label: "category",
+      id: category.id,
+      delete: (r) => category.delete(r),
+    });
+    if (template) {
+      await category
+        .setPosition(template.position + 1, { reason })
+        .then(() =>
+          log.info(scope, "Placed category below template", {
+            ...base,
+            template: template.id,
+          })
+        )
+        .catch((e) =>
+          log.warn(scope, "Could not position category", {
+            ...base,
+            error: errorText(e),
+          })
+        );
+    }
+
+    const text = await log.step(
+      scope,
+      "Create text channel",
+      { ...base, channelName: TEXT_CHANNEL_NAME },
+      () =>
+        guild.channels.create({
+          name: TEXT_CHANNEL_NAME,
+          type: ChannelType.GuildText,
+          parent: category,
+          topic: community.purpose.slice(0, 1024),
+          permissionOverwrites: buildActiveOverwrites(guild, draft, "text", []),
+          reason,
         }),
       (c) => ({ channel: c.id })
     );
@@ -745,20 +988,19 @@ export async function provisionCommunity(
     const voice = await log.step(
       scope,
       "Create voice channel",
-      { ...base, channelName: community.name.slice(0, 100) },
+      { ...base, channelName: VOICE_CHANNEL_NAME },
       () =>
         guild.channels.create({
-          name: community.name.slice(0, 100),
+          name: VOICE_CHANNEL_NAME,
           type: ChannelType.GuildVoice,
           parent: category,
           permissionOverwrites: buildActiveOverwrites(
             guild,
             draft,
             "voice",
-            category,
             []
           ),
-          reason: `Community channels: ${community.name}`,
+          reason,
         }),
       (c) => ({ channel: c.id })
     );
@@ -770,38 +1012,17 @@ export async function provisionCommunity(
 
     const updated = await updateCommunity(community.id, {
       status: "active",
-      sheriff_role_id: role.id,
+      color,
+      category_id: category.id,
+      sheriff_role_id: sheriffRole.id,
+      member_role_id: memberRole?.id ?? null,
       text_channel_id: text.id,
       voice_channel_id: voice.id,
       reviewed_by_id: reviewerId,
       reviewed_at: new Date().toISOString(),
     });
 
-    const assigned: string[] = [];
-    for (const ownerId of new Set(ownerIds)) {
-      const owner = await guild.members.fetch(ownerId).catch((e) => {
-        log.warn(scope, "Owner not found in guild; skipping sheriff role", {
-          ...base,
-          owner: ownerId,
-          error: e instanceof Error ? e.message : String(e),
-        });
-        return null;
-      });
-      if (!owner) continue;
-      await owner.roles
-        .add(role, `Sheriff of ${community.name}`)
-        .then(() =>
-          log.info(scope, "Assigned sheriff role", { ...base, owner: ownerId })
-        )
-        .catch((e) => {
-          log.error(scope, "Failed to assign sheriff role", e, {
-            ...base,
-            owner: ownerId,
-            role: role.id,
-          });
-        });
-      assigned.push(ownerId);
-    }
+    const assigned = await assignSheriffs(guild, updated, sheriffRole, ownerIds);
 
     await text
       .send({
@@ -818,7 +1039,7 @@ export async function provisionCommunity(
             .setFooter({
               text: "Discord and server-wide rules still apply here. Sheriffs can add channel rules with /sheriff rules.",
             })
-            .setColor("DarkGold"),
+            .setColor(color),
         ],
         allowedMentions: { parse: [] },
       })
@@ -834,7 +1055,10 @@ export async function provisionCommunity(
 
     log.info(scope, "Provisioned community", {
       ...base,
-      role: role.id,
+      color: formatColor(color),
+      category: category.id,
+      sheriffRole: sheriffRole.id,
+      memberRole: memberRole?.id ?? null,
       text: text.id,
       voice: voice.id,
       sheriffs: assigned,
@@ -867,7 +1091,96 @@ export async function provisionCommunity(
   }
 }
 
-/** Rewrites every overwrite on both channels from the stored state. */
+/** Gives the sheriff role to each listed member still in the server. */
+async function assignSheriffs(
+  guild: Guild,
+  community: Community,
+  role: Role,
+  userIds: string[]
+): Promise<string[]> {
+  const scope = "sheriffs";
+  const base = { community: community.id, role: role.id };
+  const assigned: string[] = [];
+  for (const userId of new Set(userIds)) {
+    const member = await guild.members.fetch(userId).catch((e) => {
+      log.warn(scope, "Member not in server; skipping sheriff role", {
+        ...base,
+        user: userId,
+        error: errorText(e),
+      });
+      return null;
+    });
+    if (!member) continue;
+    const ok = await member.roles
+      .add(role, `Sheriff of ${community.name}`)
+      .then(() => true)
+      .catch((e) => {
+        log.error(scope, "Failed to assign sheriff role", e, {
+          ...base,
+          user: userId,
+        });
+        return false;
+      });
+    if (ok) {
+      log.info(scope, "Assigned sheriff role", { ...base, user: userId });
+      assigned.push(userId);
+    }
+  }
+  return assigned;
+}
+
+/** Recreates a missing sheriff role and rebuilds the channel permissions. */
+export async function recreateSheriffRole(
+  guild: Guild,
+  community: Community
+): Promise<Community> {
+  log.warn("sheriffs", "Recreating sheriff role", {
+    community: community.id,
+    oldRole: community.sheriff_role_id,
+  });
+  const role = await createCommunityRole(
+    guild,
+    community,
+    "sheriff",
+    community.color
+  );
+  const updated = await updateCommunity(community.id, {
+    sheriff_role_id: role.id,
+  });
+  await refreshCommunityPermissions(guild, updated);
+  return updated;
+}
+
+/**
+ * Returns the member role of a private community, creating it (and updating
+ * the channel permissions) if it doesn't exist yet.
+ */
+export async function ensureMemberRole(
+  guild: Guild,
+  community: Community
+): Promise<{ community: Community; role: Role }> {
+  const existing = community.member_role_id
+    ? await guild.roles.fetch(community.member_role_id).catch(() => null)
+    : null;
+  if (existing) return { community, role: existing };
+  log.warn("members", "Member role missing; creating it", {
+    community: community.id,
+    oldRole: community.member_role_id,
+  });
+  const role = await createCommunityRole(
+    guild,
+    community,
+    "member",
+    community.color
+  );
+  const updated = await updateCommunity(community.id, {
+    member_role_id: role.id,
+  });
+  await refreshCommunityPermissions(guild, updated);
+  return { community: updated, role };
+}
+
+/** Rewrites every overwrite on the category and both channels. */
 export async function refreshCommunityPermissions(
   guild: Guild,
   community: Community
@@ -875,50 +1188,98 @@ export async function refreshCommunityPermissions(
   const scope = "permissions";
   const base = { community: community.id, status: community.status };
   log.info(scope, "Refreshing community permissions", base);
-  const { text, voice } = await getCommunityChannels(guild, community);
-  if (community.status === "archived") {
-    if (text) {
-      await log.step(scope, "Set archived overwrites on text", base, () =>
-        text.permissionOverwrites.set(
-          buildArchivedOverwrites(guild, "text"),
-          "Community archived"
-        )
-      );
-    }
-    if (voice) {
-      await log.step(scope, "Set archived overwrites on voice", base, () =>
-        voice.permissionOverwrites.set(
-          buildArchivedOverwrites(guild, "voice"),
-          "Community archived"
-        )
-      );
-    }
-    return;
-  }
+  const channels = await getCommunityChannels(guild, community);
+  const archived = community.status === "archived";
+  const members = archived ? [] : await getMemberStates(community.id);
+  const reason = archived
+    ? "Community archived"
+    : "Community permissions refreshed";
 
-  const category = await getOrCreateCategory(guild, COMMUNITY_CATEGORY_NAME);
-  const members = await getMemberStates(community.id);
-  if (text) {
-    await log.step(scope, "Set active overwrites on text", base, () =>
-      text.permissionOverwrites.set(
-        buildActiveOverwrites(guild, community, "text", category, members),
-        "Community permissions refreshed"
-      )
+  for (const [channel, kind] of [
+    [channels.category, "category"],
+    [channels.text, "text"],
+    [channels.voice, "voice"],
+  ] as const) {
+    if (!channel) continue;
+    const overwrites = archived
+      ? buildArchivedOverwrites(guild, kind)
+      : buildActiveOverwrites(guild, community, kind, members);
+    await log.step(
+      scope,
+      `Set ${archived ? "archived" : "active"} overwrites on ${kind}`,
+      { ...base, channel: channel.id },
+      () => channel.permissionOverwrites.set(overwrites, reason)
     );
   }
-  if (voice) {
-    await log.step(scope, "Set active overwrites on voice", base, () =>
-      voice.permissionOverwrites.set(
-        buildActiveOverwrites(guild, community, "voice", category, members),
-        "Community permissions refreshed"
-      )
-    );
+}
+
+/** Rebuilds one member's overwrite on the category and both channels. */
+async function applyMemberOverwrite(
+  guild: Guild,
+  community: Community,
+  userId: string,
+  state: CommunityMember | null,
+  reason: string
+): Promise<void> {
+  const scope = "access";
+  const base = { community: community.id, user: userId };
+  const member = await guild.members.fetch(userId).catch(() => null);
+  const jailed = jailedRoleHolders(guild, community).has(userId);
+  const channels = await getCommunityChannels(guild, community);
+  log.info(scope, "Rebuilding member overwrite", {
+    ...base,
+    inServer: !!member,
+    jailedWithRole: jailed,
+    state,
+  });
+  for (const [channel, kind] of [
+    [channels.category, "category"],
+    [channels.text, "text"],
+    [channels.voice, "voice"],
+  ] as const) {
+    if (!channel) {
+      log.warn(scope, "Channel missing; overwrite not applied", {
+        ...base,
+        kind,
+      });
+      continue;
+    }
+    const overwrite = memberOverwrite(state, userId, kind, jailed);
+    if (overwrite) {
+      const [limited] = limitToBot(guild, [overwrite]);
+      await log.step(
+        scope,
+        `Set member overwrite on ${kind}`,
+        {
+          ...base,
+          channel: channel.id,
+          overwrite: describeOverwrites(guild, [limited]),
+        },
+        () =>
+          channel.permissionOverwrites.create(userId, toOptions(limited), {
+            type: OverwriteType.Member,
+            reason,
+          })
+      );
+    } else if (channel.permissionOverwrites.cache.has(userId)) {
+      await log.step(
+        scope,
+        `Delete member overwrite on ${kind}`,
+        { ...base, channel: channel.id },
+        () => channel.permissionOverwrites.delete(userId, reason)
+      );
+    } else {
+      log.info(scope, `No overwrite needed on ${kind}`, {
+        ...base,
+        channel: channel.id,
+      });
+    }
   }
 }
 
 /**
  * Saves a change to one member's state in a community and rebuilds that
- * member's overwrite on both channels.
+ * member's overwrite on the category and both channels.
  */
 export async function applyMemberAccess(
   guild: Guild,
@@ -949,14 +1310,15 @@ export async function applyMemberAccess(
     });
     next.timeout_until = null;
   }
+  const empty = isEmptyState(next);
   log.info(scope, "Computed member state", {
     ...base,
     before: current,
     after: next,
-    empty: isEmptyState(next),
+    empty,
   });
 
-  if (isEmptyState(next)) {
+  if (empty) {
     await dbStep("deleteMemberState", base, () =>
       db()
         .from("ws_discord_community_members")
@@ -981,55 +1343,44 @@ export async function applyMemberAccess(
     return next;
   }
 
-  const { text, voice } = await getCommunityChannels(guild, community);
-  for (const [channel, kind] of [
-    [text, "text"],
-    [voice, "voice"],
-  ] as const) {
-    if (!channel) {
-      log.warn(scope, "Channel missing; overwrite not applied", {
-        ...base,
-        kind,
-      });
-      continue;
-    }
-    const overwrite = memberOverwrite(next, kind);
-    if (overwrite) {
-      const [limited] = limitToBot(guild, [overwrite]);
-      await log.step(
-        scope,
-        `Set member overwrite on ${kind}`,
-        {
-          ...base,
-          channel: channel.id,
-          overwrite: describeOverwrites(guild, [limited]),
-        },
-        () =>
-          channel.permissionOverwrites.create(userId, toOptions(limited), {
-            type: OverwriteType.Member,
-            reason: `Community access updated by ${actorId ?? "system"}`,
-          })
-      );
-    } else if (channel.permissionOverwrites.cache.has(userId)) {
-      await log.step(
-        scope,
-        `Delete member overwrite on ${kind}`,
-        { ...base, channel: channel.id },
-        () =>
-          channel.permissionOverwrites.delete(
-            userId,
-            "Community access cleared"
-          )
-      );
-    } else {
-      log.info(scope, `No overwrite needed on ${kind}`, {
-        ...base,
-        channel: channel.id,
-      });
-    }
-  }
-
+  await applyMemberOverwrite(
+    guild,
+    community,
+    userId,
+    empty ? null : next,
+    `Community access updated by ${actorId ?? "system"}`
+  );
   return next;
+}
+
+/**
+ * Re-checks a member's overwrite after they were jailed or released, since
+ * holding the member or sheriff role would otherwise let a jailed member in.
+ */
+export async function syncJailForMember(
+  guild: Guild,
+  member: GuildMember
+): Promise<void> {
+  const communities = await listCommunities(guild.id, ["active"]);
+  const affected = communities.filter((c) =>
+    [c.member_role_id, c.sheriff_role_id].some(
+      (id) => !!id && member.roles.cache.has(id)
+    )
+  );
+  log.info("jail", "Syncing community access after jail change", {
+    user: member.id,
+    communities: affected.map((c) => c.id),
+  });
+  for (const community of affected) {
+    const state = await getMemberState(community.id, member.id);
+    await applyMemberOverwrite(
+      guild,
+      community,
+      member.id,
+      state,
+      "Jail status changed"
+    );
+  }
 }
 
 export async function archiveCommunity(
@@ -1039,21 +1390,47 @@ export async function archiveCommunity(
   const scope = "archive";
   const base = { community: community.id, name: community.name };
   log.info(scope, "Archiving community", base);
-  const archive = await getOrCreateCategory(guild, ARCHIVE_CATEGORY_NAME);
-  assertBotCanManage(guild, archive, scope);
+  assertBotCan(guild, scope, { serverWide: [P.ManageChannels, P.ManageRoles] });
+
+  // Remember the sheriffs, so a restore can give the role back.
+  const sheriffRole = community.sheriff_role_id
+    ? await guild.roles.fetch(community.sheriff_role_id).catch(() => null)
+    : null;
+  let sheriffIds: string[] = [];
+  if (sheriffRole) {
+    await guild.members.fetch().catch((e) =>
+      log.warn(scope, "Could not fetch all members; using cache", {
+        ...base,
+        error: errorText(e),
+      })
+    );
+    sheriffIds = sheriffRole.members.map((m) => m.id);
+  }
+  log.info(scope, "Recorded sheriffs", {
+    ...base,
+    role: community.sheriff_role_id,
+    roleFound: !!sheriffRole,
+    sheriffs: sheriffIds,
+  });
+
   const updated = await updateCommunity(community.id, {
     status: "archived",
     archived_at: new Date().toISOString(),
+    archived_sheriff_ids: sheriffIds,
+    sheriff_role_id: null,
   });
-  const { text, voice } = await getCommunityChannels(guild, updated);
-  if (text) {
-    await log.step(scope, "Move text to archive", { ...base, category: archive.id }, () =>
-      text.setParent(archive, { lockPermissions: false })
+
+  if (sheriffRole) {
+    await log.step(scope, "Delete sheriff role", { ...base, role: sheriffRole.id }, () =>
+      sheriffRole.delete(`Community archived: ${community.name}`)
     );
   }
-  if (voice) {
-    await log.step(scope, "Move voice to archive", { ...base, category: archive.id }, () =>
-      voice.setParent(archive, { lockPermissions: false })
+
+  const { category, voice } = await getCommunityChannels(guild, updated);
+  if (category) {
+    const archivedName = `${community.name}${ARCHIVED_SUFFIX}`.slice(0, 100);
+    await log.step(scope, "Rename category", { ...base, to: archivedName }, () =>
+      category.setName(archivedName, "Community archived")
     );
   }
   // Nobody stays in a closed voice channel.
@@ -1063,14 +1440,13 @@ export async function archiveCommunity(
       count: voice.members.size,
     });
     for (const member of voice.members.values()) {
-      await member.voice.disconnect("Community archived").catch((e) => {
+      await member.voice.disconnect("Community archived").catch((e) =>
         log.warn(scope, "Failed to disconnect voice member", {
           ...base,
           user: member.id,
-          error: e instanceof Error ? e.message : String(e),
-        });
-        return null;
-      });
+          error: errorText(e),
+        })
+      );
     }
   }
   await refreshCommunityPermissions(guild, updated);
@@ -1084,26 +1460,46 @@ export async function restoreCommunity(
 ): Promise<Community> {
   const scope = "restore";
   const base = { community: community.id, name: community.name };
-  log.info(scope, "Restoring community", base);
-  const category = await getOrCreateCategory(guild, COMMUNITY_CATEGORY_NAME);
-  assertBotCanManage(guild, category, scope);
-  const updated = await updateCommunity(community.id, {
-    status: "active",
-    archived_at: null,
+  log.info(scope, "Restoring community", {
+    ...base,
+    sheriffs: community.archived_sheriff_ids,
   });
-  const { text, voice } = await getCommunityChannels(guild, updated);
-  if (text) {
-    await log.step(scope, "Move text to spaces", { ...base, category: category.id }, () =>
-      text.setParent(category, { lockPermissions: false })
-    );
+  assertBotCan(guild, scope, { serverWide: [P.ManageChannels, P.ManageRoles] });
+
+  const sheriffRole = await createCommunityRole(
+    guild,
+    community,
+    "sheriff",
+    community.color
+  );
+  let updated: Community;
+  try {
+    updated = await updateCommunity(community.id, {
+      status: "active",
+      archived_at: null,
+      sheriff_role_id: sheriffRole.id,
+      archived_sheriff_ids: [],
+    });
+  } catch (error) {
+    await sheriffRole.delete("Rolling back failed restore").catch(() => null);
+    throw error;
   }
-  if (voice) {
-    await log.step(scope, "Move voice to spaces", { ...base, category: category.id }, () =>
-      voice.setParent(category, { lockPermissions: false })
+
+  const assigned = await assignSheriffs(
+    guild,
+    updated,
+    sheriffRole,
+    community.archived_sheriff_ids
+  );
+
+  const { category } = await getCommunityChannels(guild, updated);
+  if (category && category.name !== community.name) {
+    await log.step(scope, "Rename category", { ...base, to: community.name }, () =>
+      category.setName(community.name.slice(0, 100), "Community restored")
     );
   }
   await refreshCommunityPermissions(guild, updated);
-  log.info(scope, "Restored community", base);
+  log.info(scope, "Restored community", { ...base, sheriffs: assigned });
   return updated;
 }
 
@@ -1343,7 +1739,7 @@ export async function logCommunityAction(
     actor: { id: string; username: string; displayAvatarURL: () => string };
     target?: GuildMember | null;
     reason?: string | null;
-    extra?: { name: string; value: string }[];
+    extra?: { name: string; value: string; inline?: boolean }[];
   }
 ): Promise<void> {
   log.info("action", details.action, {
@@ -1369,7 +1765,7 @@ export async function logCommunityAction(
       iconURL: details.actor.displayAvatarURL(),
     })
     .setTimestamp(Date.now())
-    .setColor("DarkGold");
+    .setColor(community.color ?? "DarkGold");
   if (details.target) {
     embed.addFields({
       name: "Member",
