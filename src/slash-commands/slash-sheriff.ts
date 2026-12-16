@@ -16,13 +16,6 @@ import {
   applyMemberAccess,
   autocompleteCommunities,
   canManageCommunity,
-  ensureMemberRole,
-  findColorClash,
-  formatColor,
-  parseColor,
-  pickCommunityColor,
-  setCommunityColor,
-  syncJailForMember,
   getCommunityChannels,
   getMemberState,
   getMemberStates,
@@ -148,21 +141,6 @@ export default function Command(): WSlashCommand {
         type: ApplicationCommandOptionType.Subcommand,
         options: [communityOption],
       },
-      {
-        name: "color",
-        description: "Change your community's color (used by its roles)",
-        type: ApplicationCommandOptionType.Subcommand,
-        options: [
-          {
-            name: "color",
-            description: 'A hex color like #1ABC9C, or "random"',
-            type: ApplicationCommandOptionType.String,
-            required: true,
-            max_length: 7,
-          },
-          communityOption,
-        ],
-      },
     ],
     autocomplete: (interaction) =>
       autocompleteCommunities(interaction, {
@@ -228,15 +206,7 @@ export default function Command(): WSlashCommand {
           return;
         }
         if (subcommand === "list") {
-          await interaction.editReply({
-            embeds: [await buildList(interaction, community)],
-          });
-          return;
-        }
-        if (subcommand === "color") {
-          await interaction.editReply(
-            await changeColor(interaction, community, actor)
-          );
+          await interaction.editReply({ embeds: [await buildList(community)] });
           return;
         }
 
@@ -302,8 +272,7 @@ async function runMemberAction(
   }
 
   const state = await getMemberState(community.id, target.id);
-  // Invites are the member role, not stored member state.
-  let patch: CommunityMemberPatch | null = null;
+  let patch: CommunityMemberPatch;
   let summary: string;
   let disconnect = false;
   log.info(scope, "Current member state", { ...base, state, reason });
@@ -355,46 +324,21 @@ async function runMemberAction(
       disconnect = true;
       break;
     case "invite":
-    case "uninvite": {
-      const { role } = await ensureMemberRole(guild, community);
-      const has = target.roles.cache.has(role.id);
-      log.info(scope, "Member role check", {
-        ...base,
-        role: role.id,
-        hasRole: has,
-      });
-      if (subcommand === "invite") {
-        if (has) return `<@${target.id}> is already invited.`;
-        const updated = await log.step(
-          scope,
-          "Add member role",
-          { ...base, role: role.id },
-          () => target.roles.add(role, `Invited to ${community.name} by ${actor.id}`)
-        );
-        // A role allow beats the Jail deny, so a jailed invitee needs their
-        // member overwrite rebuilt (they get in only with safe passage).
-        const jail = getRole("Jail", guild);
-        if (jail && updated.roles.cache.has(jail.id)) {
-          await syncJailForMember(guild, updated);
-        }
-        summary = `Invited <@${target.id}> to **${community.name}**.`;
-      } else {
-        if (!has) return `<@${target.id}> isn't invited.`;
-        await log.step(scope, "Remove member role", { ...base, role: role.id }, () =>
-          target.roles.remove(role, `Uninvited from ${community.name} by ${actor.id}`)
-        );
-        summary = `Removed <@${target.id}>'s invite to **${community.name}**.`;
-        disconnect = true;
-      }
+      if (state?.invited) return `<@${target.id}> is already invited.`;
+      patch = { invited: true };
+      summary = `Invited <@${target.id}> to **${community.name}**.`;
       break;
-    }
+    case "uninvite":
+      if (!state?.invited) return `<@${target.id}> isn't invited.`;
+      patch = { invited: false };
+      summary = `Removed <@${target.id}>'s invite to **${community.name}**.`;
+      disconnect = true;
+      break;
     default:
       return "Unknown action.";
   }
 
-  if (patch) {
-    await applyMemberAccess(guild, community, target.id, patch, actor.id);
-  }
+  await applyMemberAccess(guild, community, target.id, patch, actor.id);
 
   // [Kick them out of the voice channel if they just lost the right to be there]
   if (disconnect && target.voice.channelId === community.voice_channel_id) {
@@ -414,10 +358,7 @@ async function runMemberAction(
   return `✅ ${summary}`;
 }
 
-async function buildList(
-  interaction: ChatInputCommandInteraction,
-  community: Community
-): Promise<EmbedBuilder> {
+async function buildList(community: Community): Promise<EmbedBuilder> {
   const states = await getMemberStates(community.id);
   const now = Date.now();
   const mention = (ids: string[]) =>
@@ -459,56 +400,12 @@ async function buildList(
     )
     .setColor("DarkGold");
   if (community.is_private) {
-    const role = community.member_role_id
-      ? await interaction.guild!.roles.fetch(community.member_role_id).catch(() => null)
-      : null;
     embed.addFields({
       name: "Invited",
-      value: role
-        ? mention(role.members.map((m) => m.id))
-        : "No member role yet",
+      value: mention(states.filter((s) => s.invited).map((s) => s.user_id)),
     });
   }
-  if (community.color !== null) embed.setColor(community.color);
   return embed;
-}
-
-async function changeColor(
-  interaction: ChatInputCommandInteraction,
-  community: Community,
-  actor: GuildMember
-): Promise<string> {
-  const guild = interaction.guild!;
-  const scope = "/sheriff color";
-  const base = { ...interactionFields(interaction), community: community.id };
-  const input = interaction.options.getString("color", true).trim();
-  const color =
-    input.toLowerCase() === "random"
-      ? await pickCommunityColor(guild.id, community.id)
-      : parseColor(input);
-  log.info(scope, "Parsed color", {
-    ...base,
-    input,
-    color: formatColor(color),
-  });
-  if (color === null) {
-    return "That isn't a color. Use a hex code like `#1ABC9C`, or `random`.";
-  }
-  const clash = await findColorClash(guild.id, color, community.id);
-  if (clash) {
-    return `${formatColor(color)} is too close to **${clash.name}**'s color (${formatColor(clash.color)}). Pick another one so communities stay easy to tell apart.`;
-  }
-  const previous = community.color;
-  await setCommunityColor(guild, community, color);
-  await logCommunityAction(guild, community, {
-    action: "Community color changed",
-    actor: actor.user,
-    extra: [
-      { name: "From", value: formatColor(previous), inline: true },
-      { name: "To", value: formatColor(color), inline: true },
-    ],
-  });
-  return `✅ **${community.name}** is now ${formatColor(color)}.`;
 }
 
 async function editRules(
@@ -575,7 +472,7 @@ async function editRules(
         .setFooter({
           text: "Discord and server-wide rules also apply here.",
         })
-        .setColor(community.color ?? "DarkGold");
+        .setColor("DarkGold");
       if (existing) {
         await log.step(scope, "Edit rules message", { ...base, message: existing.id }, () =>
           existing.edit({ embeds: [embed] })

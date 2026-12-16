@@ -36,14 +36,10 @@ export type Database = {
         Row: {
           access_notes: string | null;
           archived_at: string | null;
-          archived_sheriff_ids: string[];
-          category_id: string | null;
-          color: number | null;
           created_at: string;
           guild_id: string;
           id: number;
           is_private: boolean;
-          member_role_id: string | null;
           name: string;
           purpose: string;
           request_message_id: string | null;
@@ -62,14 +58,10 @@ export type Database = {
         Insert: {
           access_notes?: string | null;
           archived_at?: string | null;
-          archived_sheriff_ids?: string[];
-          category_id?: string | null;
-          color?: number | null;
           created_at?: string;
           guild_id: string;
           id?: never;
           is_private?: boolean;
-          member_role_id?: string | null;
           name: string;
           purpose: string;
           request_message_id?: string | null;
@@ -88,14 +80,10 @@ export type Database = {
         Update: {
           access_notes?: string | null;
           archived_at?: string | null;
-          archived_sheriff_ids?: string[];
-          category_id?: string | null;
-          color?: number | null;
           created_at?: string;
           guild_id?: string;
           id?: never;
           is_private?: boolean;
-          member_role_id?: string | null;
           name?: string;
           purpose?: string;
           request_message_id?: string | null;
