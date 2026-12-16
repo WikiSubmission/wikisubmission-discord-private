@@ -1028,11 +1028,7 @@ export async function provisionCommunity(
     const pinged = assigned.length ? assigned : [...new Set(ownerIds)];
     await text
       .send({
-        content:
-          `In the name of God, Most Gracious, Most Merciful\n\n` +
-          (pinged.length
-            ? `${pinged.map((id) => `<@${id}>`).join(" ")}, your community is ready.`
-            : "This community is ready."),
+        content: welcomeText(community.name, pinged),
         embeds: [
           new EmbedBuilder()
             .setTitle(`Welcome to ${community.name}`)
@@ -1100,6 +1096,26 @@ export async function provisionCommunity(
     }
     throw error;
   }
+}
+
+/** Joins names as "A", "A and B" or "A, B and C". */
+function joinNames(names: string[]): string {
+  if (names.length <= 1) return names.join("");
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+function welcomeText(name: string, sheriffIds: string[]): string {
+  const greeting = sheriffIds.length
+    ? `Welcome, ${joinNames(sheriffIds.map((id) => `<@${id}>`))}! **${name}** is now open, and you are its ${sheriffIds.length > 1 ? "sheriffs" : "sheriff"}.`
+    : `Welcome to **${name}**! This community is now open.`;
+  return [
+    "In the name of God, Most Gracious, Most Merciful",
+    "",
+    greeting,
+    "This is your space to gather, share and grow together. You can set the channel rules with `/sheriff rules`, and `/sheriff` has everything you need to look after it.",
+    "",
+    "May God bless this community and everyone who joins it.",
+  ].join("\n");
 }
 
 /** Gives the sheriff role to each listed member still in the server. */
