@@ -24,8 +24,8 @@ import {
   targetRestriction,
   updateCommunity,
 } from "../utils/community-channels";
+import { communityLog as log, interactionFields } from "../utils/community-log";
 import { getRole } from "../utils/get-role";
-import { logError } from "../utils/log-error";
 
 const communityOption: APIApplicationCommandBasicOption = {
   name: "community",
@@ -150,6 +150,14 @@ export default function Command(): WSlashCommand {
     execute: async (interaction) => {
       if (!interaction.isChatInputCommand() || !interaction.guild) return;
       const subcommand = interaction.options.getSubcommand();
+      const scope = `/sheriff ${subcommand}`;
+      const base = interactionFields(interaction);
+      log.info(scope, "Command received", {
+        ...base,
+        options: interaction.options.data[0]?.options?.map(
+          (o) => `${o.name}=${o.value}`
+        ),
+      });
 
       try {
         // The rules modal must be the first response, so it can't be deferred.
@@ -170,6 +178,11 @@ export default function Command(): WSlashCommand {
           interaction.options.getString("community")
         );
         if (!community || community.status !== "active") {
+          log.warn(scope, "Rejected: no active community", {
+            ...base,
+            community: community?.id,
+            status: community?.status,
+          });
           await respond(
             "Use this inside your community's channel, or pick the community option."
           );
@@ -180,6 +193,10 @@ export default function Command(): WSlashCommand {
             ? interaction.member
             : await interaction.guild.members.fetch(interaction.user.id);
         if (!canManageCommunity(actor, community)) {
+          log.warn(scope, "Rejected: not a sheriff", {
+            ...base,
+            community: community.id,
+          });
           await respond(`You aren't a sheriff of **${community.name}**.`);
           return;
         }
@@ -199,9 +216,14 @@ export default function Command(): WSlashCommand {
           community,
           actor
         );
+        log.info(scope, "Command finished", {
+          ...base,
+          community: community.id,
+          result: message,
+        });
         await interaction.editReply(message);
       } catch (error) {
-        logError(error, __filename);
+        log.error(scope, "Command failed", error, base);
         const content = "`Internal Server Error`";
         if (interaction.deferred || interaction.replied) {
           await interaction.editReply(content).catch(() => null);
@@ -227,12 +249,25 @@ async function runMemberAction(
 
   const user = interaction.options.getUser("user", true);
   const reason = interaction.options.getString("reason");
-  const target = await guild.members.fetch(user.id).catch(() => null);
+  const scope = `/sheriff ${subcommand}`;
+  const base = {
+    ...interactionFields(interaction),
+    community: community.id,
+    target: user.id,
+  };
+  const target = await guild.members.fetch(user.id).catch((e) => {
+    log.warn(scope, "Could not fetch target member", {
+      ...base,
+      error: e instanceof Error ? e.message : String(e),
+    });
+    return null;
+  });
   if (!target) return "That member isn't in the server.";
 
   const restriction = targetRestriction(actor, target, community);
   if (restriction) return restriction;
   if (action.privateOnly && !community.is_private) {
+    log.warn(scope, "Rejected: private-only action on public community", base);
     return `**${community.name}** is public, so everyone already has access. Use block and unblock instead.`;
   }
 
@@ -240,6 +275,7 @@ async function runMemberAction(
   let patch: CommunityMemberPatch;
   let summary: string;
   let disconnect = false;
+  log.info(scope, "Current member state", { ...base, state, reason });
 
   switch (subcommand) {
     case "block":
@@ -308,7 +344,8 @@ async function runMemberAction(
   if (disconnect && target.voice.channelId === community.voice_channel_id) {
     await target.voice
       .disconnect(`Sheriff action in ${community.name}`)
-      .catch((e) => logError(e, __filename));
+      .then(() => log.info(scope, "Disconnected target from voice", base))
+      .catch((e) => log.error(scope, "Failed to disconnect target", e, base));
   }
 
   await logCommunityAction(guild, community, {
@@ -378,6 +415,8 @@ async function editRules(
 ): Promise<void> {
   const guild = interaction.guild!;
   const modalId = `sheriff-rules:${interaction.id}`;
+  const scope = "/sheriff rules";
+  const base = { ...interactionFields(interaction), community: community.id };
   const input = new TextInputBuilder()
     .setCustomId("rules")
     .setLabel("Channel rules")
@@ -402,10 +441,18 @@ async function editRules(
       time: 15 * 60 * 1000,
     })
     .catch(() => null);
-  if (!submission) return;
+  if (!submission) {
+    log.info(scope, "Rules modal not submitted (closed or timed out)", base);
+    return;
+  }
   await submission.deferReply({ flags: ["Ephemeral"] });
 
   const rules = submission.fields.getTextInputValue("rules").trim() || null;
+  log.info(scope, "Rules submitted", {
+    ...base,
+    length: rules?.length ?? 0,
+    existingMessage: community.rules_message_id,
+  });
   const { text } = await getCommunityChannels(guild, community);
   let messageId = community.rules_message_id;
 
@@ -414,7 +461,9 @@ async function editRules(
       ? await text.messages.fetch(messageId).catch(() => null)
       : null;
     if (!rules) {
-      await existing?.delete().catch((e) => logError(e, __filename));
+      await existing
+        ?.delete()
+        .catch((e) => log.error(scope, "Failed to delete rules message", e, base));
       messageId = null;
     } else {
       const embed = new EmbedBuilder()
@@ -425,13 +474,25 @@ async function editRules(
         })
         .setColor("DarkGold");
       if (existing) {
-        await existing.edit({ embeds: [embed] });
+        await log.step(scope, "Edit rules message", { ...base, message: existing.id }, () =>
+          existing.edit({ embeds: [embed] })
+        );
       } else {
-        const posted = await text.send({ embeds: [embed] });
-        await posted.pin().catch((e) => logError(e, __filename));
+        const posted = await log.step(
+          scope,
+          "Post rules message",
+          { ...base, channel: text.id },
+          () => text.send({ embeds: [embed] }),
+          (m) => ({ message: m.id })
+        );
+        await posted
+          .pin()
+          .catch((e) => log.error(scope, "Failed to pin rules message", e, base));
         messageId = posted.id;
       }
     }
+  } else {
+    log.warn(scope, "Text channel missing; rules saved but not posted", base);
   }
 
   await updateCommunity(community.id, { rules, rules_message_id: messageId });

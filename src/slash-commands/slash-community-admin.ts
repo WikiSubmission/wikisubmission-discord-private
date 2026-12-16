@@ -24,8 +24,8 @@ import {
   sheriffRoleName,
   updateCommunity,
 } from "../utils/community-channels";
+import { communityLog as log, interactionFields } from "../utils/community-log";
 import { DateUtils } from "../utils/date-utils";
-import { logError } from "../utils/log-error";
 
 const communityOption = (statusHint: string) => ({
   name: "community",
@@ -164,16 +164,28 @@ export default function Command(): WSlashCommand {
       }),
     execute: async (interaction) => {
       if (!interaction.isChatInputCommand() || !interaction.guild) return;
+      const scope = `/community-admin ${interaction.options.getSubcommand()}`;
+      const base = interactionFields(interaction);
+      log.info(scope, "Command received", {
+        ...base,
+        options: interaction.options.data[0]?.options?.map(
+          (o) => `${o.name}=${o.value}`
+        ),
+      });
       try {
         await interaction.deferReply({ flags: ["Ephemeral"] });
         await run(interaction);
+        log.info(scope, "Command finished", base);
       } catch (error) {
-        logError(error, __filename);
+        log.error(scope, "Command failed", error, base);
         await interaction
           .editReply(
-            "`Internal Server Error`. Check that the bot can manage roles and channels."
+            error instanceof Error &&
+              error.message.startsWith("The bot is missing permissions")
+              ? error.message
+              : "`Internal Server Error`. Check that the bot can manage roles and channels."
           )
-          .catch((e) => logError(e, __filename));
+          .catch((e) => log.error(scope, "Failed to send error reply", e, base));
       }
     },
   };
@@ -182,12 +194,15 @@ export default function Command(): WSlashCommand {
 async function run(interaction: ChatInputCommandInteraction): Promise<void> {
   const guild = interaction.guild!;
   const subcommand = interaction.options.getSubcommand();
+  const scope = `/community-admin ${subcommand}`;
+  const base = interactionFields(interaction);
 
   if (subcommand === "create") {
     const name = interaction.options.getString("name", true).trim();
     const purpose = interaction.options.getString("purpose", true).trim();
     const sheriff = interaction.options.getUser("sheriff", true);
     if (await findCommunityByName(guild.id, name)) {
+      log.warn(scope, "Rejected: name taken", { ...base, name });
       await interaction.editReply(
         `A community named **${name}** already exists.`
       );
@@ -214,7 +229,16 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
         interaction.user.id
       );
     } catch (error) {
-      await updateCommunity(pending.id, { status: "denied" }).catch(() => null);
+      log.error(scope, "Provisioning failed; marking row denied", error, {
+        ...base,
+        community: pending.id,
+      });
+      await updateCommunity(pending.id, { status: "denied" }).catch((e) =>
+        log.error(scope, "Failed to mark row denied", e, {
+          ...base,
+          community: pending.id,
+        })
+      );
       throw error;
     }
     await logCommunityAction(guild, community, {
@@ -263,6 +287,11 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
     interaction.options.getString("community", true)
   );
   if (!community || !["active", "archived"].includes(community.status)) {
+    log.warn(scope, "Rejected: community not found or not active/archived", {
+      ...base,
+      community: community?.id,
+      status: community?.status,
+    });
     await interaction.editReply("That community doesn't exist.");
     return;
   }
@@ -273,11 +302,25 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
     const role = community.sheriff_role_id
       ? await guild.roles.fetch(community.sheriff_role_id).catch(() => null)
       : null;
+    log.info(scope, "Sheriff change lookup", {
+      ...base,
+      community: community.id,
+      target: user.id,
+      memberFound: !!member,
+      sheriffRole: community.sheriff_role_id,
+      roleFound: !!role,
+    });
     if (!member) {
+      log.warn(scope, "Rejected: member not in server", { ...base, target: user.id });
       await interaction.editReply("That member isn't in the server.");
       return;
     }
     if (!role) {
+      log.warn(scope, "Sheriff role missing; recreating", {
+        ...base,
+        community: community.id,
+        oldRole: community.sheriff_role_id,
+      });
       const recreated = await guild.roles.create({
         name: sheriffRoleName(community.name),
         reason: `Recreated sheriff role for ${community.name}`,
@@ -288,11 +331,15 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
       await refreshCommunityPermissions(guild, updated);
       return run(interaction);
     }
-    if (subcommand === "add-sheriff") {
-      await member.roles.add(role, `Sheriff of ${community.name}`);
-    } else {
-      await member.roles.remove(role, `No longer sheriff of ${community.name}`);
-    }
+    await log.step(
+      scope,
+      subcommand === "add-sheriff" ? "Add sheriff role" : "Remove sheriff role",
+      { ...base, community: community.id, target: member.id, role: role.id },
+      () =>
+        subcommand === "add-sheriff"
+          ? member.roles.add(role, `Sheriff of ${community.name}`)
+          : member.roles.remove(role, `No longer sheriff of ${community.name}`)
+    );
     await logCommunityAction(guild, community, {
       action:
         subcommand === "add-sheriff" ? "Sheriff added" : "Sheriff removed",
@@ -311,6 +358,7 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
     const isPrivate = interaction.options.getBoolean("private");
     const safePassage = interaction.options.getBoolean("safe-passage");
     if (isPrivate === null && safePassage === null) {
+      log.warn(scope, "Rejected: no settings given", base);
       await interaction.editReply("Choose at least one setting to change.");
       return;
     }
@@ -331,6 +379,7 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
 
   if (subcommand === "archive") {
     if (community.status === "archived") {
+      log.warn(scope, "Rejected: already archived", { ...base, community: community.id });
       await interaction.editReply(`**${community.name}** is already archived.`);
       return;
     }
@@ -347,6 +396,7 @@ async function run(interaction: ChatInputCommandInteraction): Promise<void> {
 
   if (subcommand === "restore") {
     if (community.status === "active") {
+      log.warn(scope, "Rejected: already active", { ...base, community: community.id });
       await interaction.editReply(`**${community.name}** is already active.`);
       return;
     }

@@ -17,10 +17,10 @@ import {
 } from "discord.js";
 import { Database } from "../types/generated/database.types";
 import { authenticateMember } from "./authenticate-member";
+import { Fields, communityLog as log } from "./community-log";
 import { getChannel } from "./get-channel";
 import { getRole } from "./get-role";
 import { getSupabaseInternalClient } from "./get-supabase-client";
-import { logError } from "./log-error";
 
 type Tables = Database["internal"]["Tables"];
 export type Community = Tables["ws_discord_communities"]["Row"];
@@ -147,42 +147,78 @@ function db() {
   return getSupabaseInternalClient();
 }
 
+/** Runs a Supabase query with start, result and failure logged. */
+function dbStep<T>(
+  label: string,
+  fields: Fields,
+  run: () => PromiseLike<{ data: T; error: unknown }>,
+  describe?: (data: T) => Fields
+): Promise<T> {
+  return log.step(
+    "db",
+    label,
+    fields,
+    async () => {
+      const { data, error } = await run();
+      if (error) throw error;
+      return data;
+    },
+    describe
+  );
+}
+
+const found = (row: { id?: number; status?: string } | null): Fields =>
+  row ? { found: true, id: row.id, status: row.status } : { found: false };
+
 export async function getCommunity(id: number): Promise<Community | null> {
-  const { data, error } = await db()
-    .from("ws_discord_communities")
-    .select("*")
-    .eq("id", id)
-    .maybeSingle();
-  if (error) throw error;
-  return data;
+  return dbStep(
+    "getCommunity",
+    { id },
+    () =>
+      db()
+        .from("ws_discord_communities")
+        .select("*")
+        .eq("id", id)
+        .maybeSingle(),
+    found
+  );
 }
 
 export async function getCommunityByChannel(
   guildId: string,
   channelId: string
 ): Promise<Community | null> {
-  const { data, error } = await db()
-    .from("ws_discord_communities")
-    .select("*")
-    .eq("guild_id", guildId)
-    .or(`text_channel_id.eq.${channelId},voice_channel_id.eq.${channelId}`)
-    .limit(1)
-    .maybeSingle();
-  if (error) throw error;
-  return data;
+  return dbStep(
+    "getCommunityByChannel",
+    { guild: guildId, channel: channelId },
+    () =>
+      db()
+        .from("ws_discord_communities")
+        .select("*")
+        .eq("guild_id", guildId)
+        .or(`text_channel_id.eq.${channelId},voice_channel_id.eq.${channelId}`)
+        .limit(1)
+        .maybeSingle(),
+    found
+  );
 }
 
 export async function listCommunities(
   guildId: string,
   statuses: string[] = ["active", "archived", "pending"]
 ): Promise<Community[]> {
-  const { data, error } = await db()
-    .from("ws_discord_communities")
-    .select("*")
-    .eq("guild_id", guildId)
-    .in("status", statuses)
-    .order("name");
-  if (error) throw error;
+  const data = await dbStep(
+    "listCommunities",
+    { guild: guildId, statuses },
+    () =>
+      db()
+        .from("ws_discord_communities")
+        .select("*")
+        .eq("guild_id", guildId)
+        .in("status", statuses)
+        .order("name"),
+    (rows) => ({ count: rows?.length ?? 0 })
+  );
   return data ?? [];
 }
 
@@ -190,42 +226,54 @@ export async function findCommunityByName(
   guildId: string,
   name: string
 ): Promise<Community | null> {
-  const { data, error } = await db()
-    .from("ws_discord_communities")
-    .select("*")
-    .eq("guild_id", guildId)
-    .ilike("name", name.replace(/[%_\\]/g, "\\$&"))
-    .neq("status", "denied")
-    .limit(1)
-    .maybeSingle();
-  if (error) throw error;
-  return data;
+  return dbStep(
+    "findCommunityByName",
+    { guild: guildId, name },
+    () =>
+      db()
+        .from("ws_discord_communities")
+        .select("*")
+        .eq("guild_id", guildId)
+        .ilike("name", name.replace(/[%_\\]/g, "\\$&"))
+        .neq("status", "denied")
+        .limit(1)
+        .maybeSingle(),
+    found
+  );
 }
 
 export async function insertCommunity(
   values: Tables["ws_discord_communities"]["Insert"]
 ): Promise<Community> {
-  const { data, error } = await db()
-    .from("ws_discord_communities")
-    .insert(values)
-    .select("*")
-    .single();
-  if (error) throw error;
-  return data;
+  // .single() only returns null data alongside an error, which dbStep throws.
+  const row = await dbStep(
+    "insertCommunity",
+    { values },
+    () =>
+      db().from("ws_discord_communities").insert(values).select("*").single(),
+    found
+  );
+  return row as Community;
 }
 
 export async function updateCommunity(
   id: number,
   values: Tables["ws_discord_communities"]["Update"]
 ): Promise<Community> {
-  const { data, error } = await db()
-    .from("ws_discord_communities")
-    .update(values)
-    .eq("id", id)
-    .select("*")
-    .single();
-  if (error) throw error;
-  return data;
+  // .single() only returns null data alongside an error, which dbStep throws.
+  const row = await dbStep(
+    "updateCommunity",
+    { id, values },
+    () =>
+      db()
+        .from("ws_discord_communities")
+        .update(values)
+        .eq("id", id)
+        .select("*")
+        .single(),
+    found
+  );
+  return row as Community;
 }
 
 /**
@@ -236,37 +284,48 @@ export async function claimPendingRequest(
   id: number,
   reviewerId: string
 ): Promise<Community | null> {
-  const { data, error } = await db()
-    .from("ws_discord_communities")
-    .update({
-      reviewed_by_id: reviewerId,
-      reviewed_at: new Date().toISOString(),
-    })
-    .eq("id", id)
-    .eq("status", "pending")
-    .is("reviewed_by_id", null)
-    .select("*")
-    .maybeSingle();
-  if (error) throw error;
-  return data;
+  return dbStep(
+    "claimPendingRequest",
+    { id, reviewer: reviewerId },
+    () =>
+      db()
+        .from("ws_discord_communities")
+        .update({
+          reviewed_by_id: reviewerId,
+          reviewed_at: new Date().toISOString(),
+        })
+        .eq("id", id)
+        .eq("status", "pending")
+        .is("reviewed_by_id", null)
+        .select("*")
+        .maybeSingle(),
+    (row) => ({ claimed: !!row, guild: row?.guild_id })
+  );
 }
 
 export async function releasePendingRequest(id: number): Promise<void> {
-  await db()
-    .from("ws_discord_communities")
-    .update({ reviewed_by_id: null, reviewed_at: null })
-    .eq("id", id)
-    .eq("status", "pending");
+  await dbStep("releasePendingRequest", { id }, () =>
+    db()
+      .from("ws_discord_communities")
+      .update({ reviewed_by_id: null, reviewed_at: null })
+      .eq("id", id)
+      .eq("status", "pending")
+  );
 }
 
 export async function getMemberStates(
   communityId: number
 ): Promise<CommunityMember[]> {
-  const { data, error } = await db()
-    .from("ws_discord_community_members")
-    .select("*")
-    .eq("community_id", communityId);
-  if (error) throw error;
+  const data = await dbStep(
+    "getMemberStates",
+    { community: communityId },
+    () =>
+      db()
+        .from("ws_discord_community_members")
+        .select("*")
+        .eq("community_id", communityId),
+    (rows) => ({ count: rows?.length ?? 0 })
+  );
   return data ?? [];
 }
 
@@ -274,14 +333,18 @@ export async function getMemberState(
   communityId: number,
   userId: string
 ): Promise<CommunityMember | null> {
-  const { data, error } = await db()
-    .from("ws_discord_community_members")
-    .select("*")
-    .eq("community_id", communityId)
-    .eq("user_id", userId)
-    .maybeSingle();
-  if (error) throw error;
-  return data;
+  return dbStep(
+    "getMemberState",
+    { community: communityId, user: userId },
+    () =>
+      db()
+        .from("ws_discord_community_members")
+        .select("*")
+        .eq("community_id", communityId)
+        .eq("user_id", userId)
+        .maybeSingle(),
+    (row) => ({ found: !!row, state: row })
+  );
 }
 
 function isTimedOut(state: Pick<CommunityMember, "timeout_until">): boolean {
@@ -402,7 +465,31 @@ function buildActiveOverwrites(
     }
   }
 
-  return limitToBot(guild, list);
+  const limited = limitToBot(guild, list);
+  log.info("permissions", "Built active overwrites", {
+    community: community.id,
+    kind,
+    private: community.is_private,
+    sheriffRole: community.sheriff_role_id,
+    memberStates: members.length,
+    overwrites: describeOverwrites(guild, limited),
+  });
+  return limited;
+}
+
+/** Readable summary of overwrites for logs: target, allowed and denied names. */
+function describeOverwrites(guild: Guild, list: Overwrite[]): string[] {
+  return list.map((o) => {
+    const target =
+      o.id === guild.id
+        ? "@everyone"
+        : o.type === OverwriteType.Role
+          ? `role:${guild.roles.cache.get(o.id)?.name ?? o.id}`
+          : `member:${o.id}`;
+    const allow = new PermissionsBitField(o.allow).toArray().join("|") || "-";
+    const deny = new PermissionsBitField(o.deny).toArray().join("|") || "-";
+    return `${target} allow=${allow} deny=${deny}`;
+  });
 }
 
 function buildArchivedOverwrites(guild: Guild, kind: ChannelKind): Overwrite[] {
@@ -416,7 +503,12 @@ function buildArchivedOverwrites(guild: Guild, kind: ChannelKind): Overwrite[] {
       kind === "text" ? BOT_TEXT : BOT_VOICE
     );
   }
-  return limitToBot(guild, list);
+  const limited = limitToBot(guild, list);
+  log.info("permissions", "Built archived overwrites", {
+    kind,
+    overwrites: describeOverwrites(guild, limited),
+  });
+  return limited;
 }
 
 /**
@@ -427,22 +519,77 @@ function buildArchivedOverwrites(guild: Guild, kind: ChannelKind): Overwrite[] {
  */
 function limitToBot(guild: Guild, list: Overwrite[]): Overwrite[] {
   const me = guild.members.me;
-  if (!me || me.permissions.has(P.Administrator)) return list;
+  if (!me) {
+    log.warn("permissions", "Bot member is not cached; overwrites not limited", {
+      guild: guild.id,
+    });
+    return list;
+  }
+  if (me.permissions.has(P.Administrator)) return list;
   const held = me.permissions.bitfield & invert(P.ManageRoles);
   let dropped = NONE;
   const limited = list.map((o) => {
     dropped |= (o.allow | o.deny) & invert(held);
     return { ...o, allow: o.allow & held, deny: o.deny & held };
   });
+  // ManageRoles is always stripped for non-admin bots, even when held, so it
+  // is not reported as missing.
+  if (dropped & P.ManageRoles) {
+    log.info("permissions", "Left ManageRoles out of overwrites (needs Administrator)", {
+      guild: guild.id,
+    });
+    dropped &= invert(P.ManageRoles);
+  }
   if (dropped !== NONE) {
-    console.warn(
-      `[community-channels] The bot lacks these permissions, so they were left out of channel overwrites: ${new PermissionsBitField(dropped).toArray().join(", ")}`
+    log.warn(
+      "permissions",
+      "The bot lacks these permissions, so they were left out of channel overwrites",
+      {
+        guild: guild.id,
+        dropped: new PermissionsBitField(dropped).toArray(),
+        botPermissions: me.permissions.toArray(),
+      }
     );
   }
   return limited;
 }
 
 // [Discord resources]
+
+/**
+ * Checks the bot can create and edit channels in a category before any
+ * Discord call is made, so a missing permission shows up as one clear log
+ * line and error instead of a bare 403 halfway through setup.
+ */
+function assertBotCanManage(
+  guild: Guild,
+  category: CategoryChannel,
+  scope: string
+): void {
+  const me = guild.members.me;
+  if (!me) throw new Error("The bot's own member isn't cached in this server.");
+  const inCategory = category.permissionsFor(me);
+  const required = [
+    ["ManageChannels (in category)", inCategory.has(P.ManageChannels)],
+    ["ViewChannel (in category)", inCategory.has(P.ViewChannel)],
+    ["ManageRoles (server-wide)", me.permissions.has(P.ManageRoles)],
+  ] as const;
+  const missing = required.filter(([, ok]) => !ok).map(([name]) => name);
+  log.info(scope, "Bot permission check", {
+    guild: guild.id,
+    category: category.id,
+    categoryName: category.name,
+    botRoles: me.roles.cache.map((r) => r.name),
+    serverWide: me.permissions.toArray(),
+    inCategory: inCategory.toArray(),
+    missing,
+  });
+  if (missing.length) {
+    throw new Error(
+      `The bot is missing permissions: ${missing.join(", ")}. Grant them to the bot's role (or on the "${category.name}" category).`
+    );
+  }
+}
 
 async function getOrCreateCategory(
   guild: Guild,
@@ -452,26 +599,64 @@ async function getOrCreateCategory(
     (c): c is CategoryChannel =>
       c.type === ChannelType.GuildCategory && c.name === name
   );
-  if (existing) return existing;
-  return guild.channels.create({
-    name,
-    type: ChannelType.GuildCategory,
-    reason: "Community channels",
-  });
+  if (existing) {
+    log.info("discord", "Using existing category", {
+      name,
+      category: existing.id,
+    });
+    return existing;
+  }
+  return log.step(
+    "discord",
+    "Create category",
+    { guild: guild.id, name },
+    () =>
+      guild.channels.create({
+        name,
+        type: ChannelType.GuildCategory,
+        reason: "Community channels",
+      }),
+    (c) => ({ category: c.id })
+  );
 }
 
 export async function getCommunityChannels(
   guild: Guild,
   community: Community
 ): Promise<{ text: TextChannel | null; voice: VoiceChannel | null }> {
-  const fetchChannel = async (id: string | null) =>
-    id ? await guild.channels.fetch(id).catch(() => null) : null;
-  const text = await fetchChannel(community.text_channel_id);
-  const voice = await fetchChannel(community.voice_channel_id);
-  return {
+  const fetchChannel = async (id: string | null, kind: ChannelKind) => {
+    if (!id) return null;
+    return guild.channels.fetch(id).catch((e) => {
+      log.warn("discord", "Could not fetch community channel", {
+        community: community.id,
+        kind,
+        channel: id,
+        error: e instanceof Error ? e.message : String(e),
+      });
+      return null;
+    });
+  };
+  const text = await fetchChannel(community.text_channel_id, "text");
+  const voice = await fetchChannel(community.voice_channel_id, "voice");
+  const result = {
     text: text?.type === ChannelType.GuildText ? text : null,
     voice: voice?.type === ChannelType.GuildVoice ? voice : null,
   };
+  if (
+    (community.text_channel_id && !result.text) ||
+    (community.voice_channel_id && !result.voice)
+  ) {
+    log.warn("discord", "Community channel missing or wrong type", {
+      community: community.id,
+      textId: community.text_channel_id,
+      textFound: !!result.text,
+      textType: text?.type,
+      voiceId: community.voice_channel_id,
+      voiceFound: !!result.voice,
+      voiceType: voice?.type,
+    });
+  }
+  return result;
 }
 
 export function toTextChannelName(name: string): string {
@@ -501,47 +686,87 @@ export async function provisionCommunity(
   ownerIds: string[],
   reviewerId: string
 ): Promise<Community> {
-  const created: { delete: (reason?: string) => Promise<unknown> }[] = [];
+  const scope = "provision";
+  const base = { community: community.id, name: community.name };
+  log.info(scope, "Provisioning community", {
+    ...base,
+    guild: guild.id,
+    private: community.is_private,
+    owners: ownerIds,
+    reviewer: reviewerId,
+    botPermissions: guild.members.me?.permissions.toArray(),
+  });
+  const created: {
+    label: string;
+    id: string;
+    delete: (reason?: string) => Promise<unknown>;
+  }[] = [];
   try {
     const category = await getOrCreateCategory(guild, COMMUNITY_CATEGORY_NAME);
-    const role = await guild.roles.create({
-      name: sheriffRoleName(community.name),
-      mentionable: false,
-      hoist: false,
-      reason: `Community channels: ${community.name}`,
-    });
-    created.push(role);
+    assertBotCanManage(guild, category, scope);
+    const role = await log.step(
+      scope,
+      "Create sheriff role",
+      { ...base, roleName: sheriffRoleName(community.name) },
+      () =>
+        guild.roles.create({
+          name: sheriffRoleName(community.name),
+          mentionable: false,
+          hoist: false,
+          reason: `Community channels: ${community.name}`,
+        }),
+      (r) => ({ role: r.id })
+    );
+    created.push({ label: "role", id: role.id, delete: (r) => role.delete(r) });
 
     const draft: Community = { ...community, sheriff_role_id: role.id };
-    const text = await guild.channels.create({
-      name: toTextChannelName(community.name),
-      type: ChannelType.GuildText,
-      parent: category,
-      topic: community.purpose.slice(0, 1024),
-      permissionOverwrites: buildActiveOverwrites(
-        guild,
-        draft,
-        "text",
-        category,
-        []
-      ),
-      reason: `Community channels: ${community.name}`,
+    const text = await log.step(
+      scope,
+      "Create text channel",
+      { ...base, channelName: toTextChannelName(community.name) },
+      () =>
+        guild.channels.create({
+          name: toTextChannelName(community.name),
+          type: ChannelType.GuildText,
+          parent: category,
+          topic: community.purpose.slice(0, 1024),
+          permissionOverwrites: buildActiveOverwrites(
+            guild,
+            draft,
+            "text",
+            category,
+            []
+          ),
+          reason: `Community channels: ${community.name}`,
+        }),
+      (c) => ({ channel: c.id })
+    );
+    created.push({ label: "text", id: text.id, delete: (r) => text.delete(r) });
+    const voice = await log.step(
+      scope,
+      "Create voice channel",
+      { ...base, channelName: community.name.slice(0, 100) },
+      () =>
+        guild.channels.create({
+          name: community.name.slice(0, 100),
+          type: ChannelType.GuildVoice,
+          parent: category,
+          permissionOverwrites: buildActiveOverwrites(
+            guild,
+            draft,
+            "voice",
+            category,
+            []
+          ),
+          reason: `Community channels: ${community.name}`,
+        }),
+      (c) => ({ channel: c.id })
+    );
+    created.push({
+      label: "voice",
+      id: voice.id,
+      delete: (r) => voice.delete(r),
     });
-    created.push(text);
-    const voice = await guild.channels.create({
-      name: community.name.slice(0, 100),
-      type: ChannelType.GuildVoice,
-      parent: category,
-      permissionOverwrites: buildActiveOverwrites(
-        guild,
-        draft,
-        "voice",
-        category,
-        []
-      ),
-      reason: `Community channels: ${community.name}`,
-    });
-    created.push(voice);
 
     const updated = await updateCommunity(community.id, {
       status: "active",
@@ -554,11 +779,27 @@ export async function provisionCommunity(
 
     const assigned: string[] = [];
     for (const ownerId of new Set(ownerIds)) {
-      const owner = await guild.members.fetch(ownerId).catch(() => null);
-      if (!owner) continue;
-      await owner.roles.add(role, `Sheriff of ${community.name}`).catch((e) => {
-        logError(e, __filename);
+      const owner = await guild.members.fetch(ownerId).catch((e) => {
+        log.warn(scope, "Owner not found in guild; skipping sheriff role", {
+          ...base,
+          owner: ownerId,
+          error: e instanceof Error ? e.message : String(e),
+        });
+        return null;
       });
+      if (!owner) continue;
+      await owner.roles
+        .add(role, `Sheriff of ${community.name}`)
+        .then(() =>
+          log.info(scope, "Assigned sheriff role", { ...base, owner: ownerId })
+        )
+        .catch((e) => {
+          log.error(scope, "Failed to assign sheriff role", e, {
+            ...base,
+            owner: ownerId,
+            role: role.id,
+          });
+        });
       assigned.push(ownerId);
     }
 
@@ -581,14 +822,46 @@ export async function provisionCommunity(
         ],
         allowedMentions: { parse: [] },
       })
-      .catch((e) => logError(e, __filename));
+      .then((m) =>
+        log.info(scope, "Posted welcome message", { ...base, message: m.id })
+      )
+      .catch((e) =>
+        log.error(scope, "Failed to post welcome message", e, {
+          ...base,
+          channel: text.id,
+        })
+      );
 
+    log.info(scope, "Provisioned community", {
+      ...base,
+      role: role.id,
+      text: text.id,
+      voice: voice.id,
+      sheriffs: assigned,
+    });
     return updated;
   } catch (error) {
+    log.error(scope, "Provisioning failed; rolling back", error, {
+      ...base,
+      created: created.map((c) => `${c.label}:${c.id}`),
+    });
     for (const resource of created.reverse()) {
       await resource
         .delete("Rolling back failed community setup")
-        .catch((e) => logError(e, __filename));
+        .then(() =>
+          log.info(scope, "Rolled back resource", {
+            ...base,
+            resource: resource.label,
+            id: resource.id,
+          })
+        )
+        .catch((e) =>
+          log.error(scope, "Rollback failed for resource", e, {
+            ...base,
+            resource: resource.label,
+            id: resource.id,
+          })
+        );
     }
     throw error;
   }
@@ -599,29 +872,48 @@ export async function refreshCommunityPermissions(
   guild: Guild,
   community: Community
 ): Promise<void> {
+  const scope = "permissions";
+  const base = { community: community.id, status: community.status };
+  log.info(scope, "Refreshing community permissions", base);
   const { text, voice } = await getCommunityChannels(guild, community);
   if (community.status === "archived") {
-    await text?.permissionOverwrites.set(
-      buildArchivedOverwrites(guild, "text"),
-      "Community archived"
-    );
-    await voice?.permissionOverwrites.set(
-      buildArchivedOverwrites(guild, "voice"),
-      "Community archived"
-    );
+    if (text) {
+      await log.step(scope, "Set archived overwrites on text", base, () =>
+        text.permissionOverwrites.set(
+          buildArchivedOverwrites(guild, "text"),
+          "Community archived"
+        )
+      );
+    }
+    if (voice) {
+      await log.step(scope, "Set archived overwrites on voice", base, () =>
+        voice.permissionOverwrites.set(
+          buildArchivedOverwrites(guild, "voice"),
+          "Community archived"
+        )
+      );
+    }
     return;
   }
 
   const category = await getOrCreateCategory(guild, COMMUNITY_CATEGORY_NAME);
   const members = await getMemberStates(community.id);
-  await text?.permissionOverwrites.set(
-    buildActiveOverwrites(guild, community, "text", category, members),
-    "Community permissions refreshed"
-  );
-  await voice?.permissionOverwrites.set(
-    buildActiveOverwrites(guild, community, "voice", category, members),
-    "Community permissions refreshed"
-  );
+  if (text) {
+    await log.step(scope, "Set active overwrites on text", base, () =>
+      text.permissionOverwrites.set(
+        buildActiveOverwrites(guild, community, "text", category, members),
+        "Community permissions refreshed"
+      )
+    );
+  }
+  if (voice) {
+    await log.step(scope, "Set active overwrites on voice", base, () =>
+      voice.permissionOverwrites.set(
+        buildActiveOverwrites(guild, community, "voice", category, members),
+        "Community permissions refreshed"
+      )
+    );
+  }
 }
 
 /**
@@ -635,6 +927,9 @@ export async function applyMemberAccess(
   patch: CommunityMemberPatch,
   actorId: string | null
 ): Promise<CommunityMember> {
+  const scope = "access";
+  const base = { community: community.id, user: userId, actor: actorId };
+  log.info(scope, "Applying member access change", { ...base, patch });
   const current = await getMemberState(community.id, userId);
   const next: CommunityMember = {
     community_id: community.id,
@@ -647,43 +942,90 @@ export async function applyMemberAccess(
     updated_by_id: actorId,
     ...patch,
   };
-  if (next.timeout_until && !isTimedOut(next)) next.timeout_until = null;
+  if (next.timeout_until && !isTimedOut(next)) {
+    log.info(scope, "Timeout already expired; clearing it", {
+      ...base,
+      timeoutUntil: next.timeout_until,
+    });
+    next.timeout_until = null;
+  }
+  log.info(scope, "Computed member state", {
+    ...base,
+    before: current,
+    after: next,
+    empty: isEmptyState(next),
+  });
 
   if (isEmptyState(next)) {
-    const { error } = await db()
-      .from("ws_discord_community_members")
-      .delete()
-      .eq("community_id", community.id)
-      .eq("user_id", userId);
-    if (error) throw error;
+    await dbStep("deleteMemberState", base, () =>
+      db()
+        .from("ws_discord_community_members")
+        .delete()
+        .eq("community_id", community.id)
+        .eq("user_id", userId)
+    );
   } else {
-    const { error } = await db()
-      .from("ws_discord_community_members")
-      .upsert(next, { onConflict: "community_id,user_id" });
-    if (error) throw error;
+    await dbStep("upsertMemberState", base, () =>
+      db()
+        .from("ws_discord_community_members")
+        .upsert(next, { onConflict: "community_id,user_id" })
+    );
   }
 
   scheduleTimeoutExpiry(guild, community.id, userId, next.timeout_until);
-  if (community.status !== "active") return next;
+  if (community.status !== "active") {
+    log.info(scope, "Community not active; skipping channel overwrites", {
+      ...base,
+      status: community.status,
+    });
+    return next;
+  }
 
   const { text, voice } = await getCommunityChannels(guild, community);
   for (const [channel, kind] of [
     [text, "text"],
     [voice, "voice"],
   ] as const) {
-    if (!channel) continue;
+    if (!channel) {
+      log.warn(scope, "Channel missing; overwrite not applied", {
+        ...base,
+        kind,
+      });
+      continue;
+    }
     const overwrite = memberOverwrite(next, kind);
     if (overwrite) {
       const [limited] = limitToBot(guild, [overwrite]);
-      await channel.permissionOverwrites.create(userId, toOptions(limited), {
-        type: OverwriteType.Member,
-        reason: `Community access updated by ${actorId ?? "system"}`,
-      });
-    } else if (channel.permissionOverwrites.cache.has(userId)) {
-      await channel.permissionOverwrites.delete(
-        userId,
-        "Community access cleared"
+      await log.step(
+        scope,
+        `Set member overwrite on ${kind}`,
+        {
+          ...base,
+          channel: channel.id,
+          overwrite: describeOverwrites(guild, [limited]),
+        },
+        () =>
+          channel.permissionOverwrites.create(userId, toOptions(limited), {
+            type: OverwriteType.Member,
+            reason: `Community access updated by ${actorId ?? "system"}`,
+          })
       );
+    } else if (channel.permissionOverwrites.cache.has(userId)) {
+      await log.step(
+        scope,
+        `Delete member overwrite on ${kind}`,
+        { ...base, channel: channel.id },
+        () =>
+          channel.permissionOverwrites.delete(
+            userId,
+            "Community access cleared"
+          )
+      );
+    } else {
+      log.info(scope, `No overwrite needed on ${kind}`, {
+        ...base,
+        channel: channel.id,
+      });
     }
   }
 
@@ -694,21 +1036,45 @@ export async function archiveCommunity(
   guild: Guild,
   community: Community
 ): Promise<Community> {
+  const scope = "archive";
+  const base = { community: community.id, name: community.name };
+  log.info(scope, "Archiving community", base);
   const archive = await getOrCreateCategory(guild, ARCHIVE_CATEGORY_NAME);
+  assertBotCanManage(guild, archive, scope);
   const updated = await updateCommunity(community.id, {
     status: "archived",
     archived_at: new Date().toISOString(),
   });
   const { text, voice } = await getCommunityChannels(guild, updated);
-  await text?.setParent(archive, { lockPermissions: false });
-  await voice?.setParent(archive, { lockPermissions: false });
+  if (text) {
+    await log.step(scope, "Move text to archive", { ...base, category: archive.id }, () =>
+      text.setParent(archive, { lockPermissions: false })
+    );
+  }
+  if (voice) {
+    await log.step(scope, "Move voice to archive", { ...base, category: archive.id }, () =>
+      voice.setParent(archive, { lockPermissions: false })
+    );
+  }
   // Nobody stays in a closed voice channel.
   if (voice) {
+    log.info(scope, "Disconnecting voice members", {
+      ...base,
+      count: voice.members.size,
+    });
     for (const member of voice.members.values()) {
-      await member.voice.disconnect("Community archived").catch(() => null);
+      await member.voice.disconnect("Community archived").catch((e) => {
+        log.warn(scope, "Failed to disconnect voice member", {
+          ...base,
+          user: member.id,
+          error: e instanceof Error ? e.message : String(e),
+        });
+        return null;
+      });
     }
   }
   await refreshCommunityPermissions(guild, updated);
+  log.info(scope, "Archived community", base);
   return updated;
 }
 
@@ -716,15 +1082,28 @@ export async function restoreCommunity(
   guild: Guild,
   community: Community
 ): Promise<Community> {
+  const scope = "restore";
+  const base = { community: community.id, name: community.name };
+  log.info(scope, "Restoring community", base);
   const category = await getOrCreateCategory(guild, COMMUNITY_CATEGORY_NAME);
+  assertBotCanManage(guild, category, scope);
   const updated = await updateCommunity(community.id, {
     status: "active",
     archived_at: null,
   });
   const { text, voice } = await getCommunityChannels(guild, updated);
-  await text?.setParent(category, { lockPermissions: false });
-  await voice?.setParent(category, { lockPermissions: false });
+  if (text) {
+    await log.step(scope, "Move text to spaces", { ...base, category: category.id }, () =>
+      text.setParent(category, { lockPermissions: false })
+    );
+  }
+  if (voice) {
+    await log.step(scope, "Move voice to spaces", { ...base, category: category.id }, () =>
+      voice.setParent(category, { lockPermissions: false })
+    );
+  }
   await refreshCommunityPermissions(guild, updated);
+  log.info(scope, "Restored community", base);
   return updated;
 }
 
@@ -741,13 +1120,38 @@ export function canManageCommunity(
   member: GuildMember,
   community: Community
 ): boolean {
-  return (
-    isSheriff(member, community) || authenticateMember(member, "MOD_AND_ABOVE")
-  );
+  const sheriff = isSheriff(member, community);
+  const staff = authenticateMember(member, "MOD_AND_ABOVE");
+  log.info("auth", "Checked community management rights", {
+    community: community.id,
+    member: member.id,
+    sheriffRole: community.sheriff_role_id,
+    sheriff,
+    staff,
+    allowed: sheriff || staff,
+  });
+  return sheriff || staff;
 }
 
 /** Returns why the actor may not moderate the target, or null if they may. */
 export function targetRestriction(
+  actor: GuildMember,
+  target: GuildMember,
+  community: Community
+): string | null {
+  const result = computeTargetRestriction(actor, target, community);
+  log.info("auth", "Checked target restriction", {
+    community: community.id,
+    actor: actor.id,
+    target: target.id,
+    targetIsSheriff: isSheriff(target, community),
+    targetIsStaff: authenticateMember(target, "MOD_AND_ABOVE"),
+    restriction: result,
+  });
+  return result;
+}
+
+function computeTargetRestriction(
   actor: GuildMember,
   target: GuildMember,
   community: Community
@@ -776,27 +1180,73 @@ export async function resolveCommunity(
   interaction: Interaction,
   optionValue: string | null
 ): Promise<Community | null> {
-  if (!interaction.guildId) return null;
+  const fields = {
+    interaction: interaction.id,
+    guild: interaction.guildId,
+    channel: interaction.channelId,
+    option: optionValue,
+  };
+  if (!interaction.guildId) {
+    log.warn("resolve", "No guild on interaction", fields);
+    return null;
+  }
+  let community: Community | null;
+  let via: string;
   if (optionValue) {
     const id = Number(optionValue);
     if (!Number.isInteger(id)) {
-      return findCommunityByName(interaction.guildId, optionValue);
+      via = "name";
+      community = await findCommunityByName(interaction.guildId, optionValue);
+    } else {
+      via = "id";
+      community = await getCommunity(id);
+      if (community && community.guild_id !== interaction.guildId) {
+        log.warn("resolve", "Community belongs to another guild", {
+          ...fields,
+          communityGuild: community.guild_id,
+        });
+        community = null;
+      }
     }
-    const community = await getCommunity(id);
-    return community?.guild_id === interaction.guildId ? community : null;
+  } else if (!interaction.channelId) {
+    log.warn("resolve", "No option and no channel on interaction", fields);
+    return null;
+  } else {
+    via = "channel";
+    community = await getCommunityByChannel(
+      interaction.guildId,
+      interaction.channelId
+    );
   }
-  if (!interaction.channelId) return null;
-  return getCommunityByChannel(interaction.guildId, interaction.channelId);
+  log.info("resolve", "Resolved community", {
+    ...fields,
+    via,
+    community: community?.id ?? null,
+    name: community?.name,
+    status: community?.status,
+  });
+  return community;
 }
 
 export async function autocompleteCommunities(
   interaction: AutocompleteInteraction,
   options: { statuses: string[]; sheriffOnly: boolean }
 ): Promise<void> {
-  if (!interaction.guild) return interaction.respond([]);
+  if (!interaction.guild) {
+    log.warn("autocomplete", "No guild on interaction", {
+      interaction: interaction.id,
+    });
+    return interaction.respond([]);
+  }
   const member = await interaction.guild.members
     .fetch(interaction.user.id)
-    .catch(() => null);
+    .catch((e) => {
+      log.warn("autocomplete", "Could not fetch member", {
+        user: interaction.user.id,
+        error: e instanceof Error ? e.message : String(e),
+      });
+      return null;
+    });
   if (!member) return interaction.respond([]);
 
   const query = String(interaction.options.getFocused()).toLowerCase();
@@ -806,16 +1256,25 @@ export async function autocompleteCommunities(
     options.statuses
   );
 
-  await interaction.respond(
-    communities
-      .filter((c) => !options.sheriffOnly || isStaff || isSheriff(member, c))
-      .filter((c) => c.name.toLowerCase().includes(query))
-      .slice(0, 25)
-      .map((c) => ({
-        name: `${c.name}${c.status !== "active" ? ` (${c.status})` : ""}`,
-        value: String(c.id),
-      }))
-  );
+  const choices = communities
+    .filter((c) => !options.sheriffOnly || isStaff || isSheriff(member, c))
+    .filter((c) => c.name.toLowerCase().includes(query))
+    .slice(0, 25)
+    .map((c) => ({
+      name: `${c.name}${c.status !== "active" ? ` (${c.status})` : ""}`,
+      value: String(c.id),
+    }));
+  log.info("autocomplete", "Responding with communities", {
+    command: interaction.commandName,
+    user: interaction.user.id,
+    query,
+    statuses: options.statuses,
+    sheriffOnly: options.sheriffOnly,
+    isStaff,
+    total: communities.length,
+    shown: choices.length,
+  });
+  await interaction.respond(choices);
 }
 
 export async function logCommunityAction(
@@ -829,8 +1288,21 @@ export async function logCommunityAction(
     extra?: { name: string; value: string }[];
   }
 ): Promise<void> {
+  log.info("action", details.action, {
+    community: community.id,
+    name: community.name,
+    actor: details.actor.id,
+    target: details.target?.id,
+    reason: details.reason,
+    extra: details.extra?.map((f) => `${f.name}: ${f.value}`),
+  });
   const staffLog = getChannel("staff-log", "text", guild);
-  if (!staffLog) return;
+  if (!staffLog) {
+    log.warn("action", "Staff log channel not found; embed not sent", {
+      community: community.id,
+    });
+    return;
+  }
   const embed = new EmbedBuilder()
     .setAuthor({ name: `Community: ${community.name}` })
     .setDescription(details.action)
@@ -851,7 +1323,12 @@ export async function logCommunityAction(
   if (details.extra) embed.addFields(details.extra);
   await staffLog
     .send({ embeds: [embed], allowedMentions: { parse: [] } })
-    .catch((e) => logError(e, __filename));
+    .catch((e) =>
+      log.error("action", "Failed to send staff log embed", e, {
+        community: community.id,
+        channel: staffLog.id,
+      })
+    );
 }
 
 export function describeChannels(community: Community): string {
@@ -876,16 +1353,31 @@ export async function clearSafePassage(
   guild: Guild,
   userId: string
 ): Promise<void> {
-  const { data, error } = await db()
-    .from("ws_discord_community_members")
-    .select("community_id")
-    .eq("user_id", userId)
-    .eq("safe_passage", true);
-  if (error) throw error;
+  const data = await dbStep(
+    "findSafePassages",
+    { user: userId },
+    () =>
+      db()
+        .from("ws_discord_community_members")
+        .select("community_id")
+        .eq("user_id", userId)
+        .eq("safe_passage", true),
+    (rows) => ({ communities: rows?.map((r) => r.community_id) ?? [] })
+  );
 
   for (const row of data ?? []) {
     const community = await getCommunity(row.community_id);
-    if (!community || community.guild_id !== guild.id) continue;
+    if (!community || community.guild_id !== guild.id) {
+      log.warn("upkeep", "Skipping safe passage cleanup for missing community", {
+        community: row.community_id,
+        user: userId,
+      });
+      continue;
+    }
+    log.info("upkeep", "Clearing safe passage after release from jail", {
+      community: community.id,
+      user: userId,
+    });
     await applyMemberAccess(
       guild,
       community,
@@ -913,19 +1405,36 @@ export function scheduleTimeoutExpiry(
 ): void {
   const key = timerKey(communityId, userId);
   const existing = timeoutTimers.get(key);
-  if (existing) clearTimeout(existing);
+  if (existing) {
+    clearTimeout(existing);
+    log.info("timeouts", "Cleared existing timeout timer", { key });
+  }
   timeoutTimers.delete(key);
   if (!timeoutUntil) return;
 
   const delay = new Date(timeoutUntil).getTime() - Date.now();
-  if (delay > MAX_TIMER_MS) return;
+  if (delay > MAX_TIMER_MS) {
+    log.info("timeouts", "Timeout too far out for a timer; hourly sweep will arm it", {
+      key,
+      timeoutUntil,
+      delayMs: delay,
+    });
+    return;
+  }
+  log.info("timeouts", "Armed timeout timer", {
+    key,
+    timeoutUntil,
+    delayMs: Math.max(delay, 0) + 1000,
+    activeTimers: timeoutTimers.size + 1,
+  });
   timeoutTimers.set(
     key,
     setTimeout(
       () => {
         timeoutTimers.delete(key);
+        log.info("timeouts", "Timeout timer fired", { key });
         liftTimeout(guild, communityId, userId).catch((e) =>
-          logError(e, __filename)
+          log.error("timeouts", "Failed to lift timeout", e, { key })
         );
       },
       Math.max(delay, 0) + 1000
@@ -938,11 +1447,26 @@ async function liftTimeout(
   communityId: number,
   userId: string
 ): Promise<void> {
+  const fields = { community: communityId, user: userId };
   const state = await getMemberState(communityId, userId);
   // Skip if the timeout was lifted or extended since the timer was set.
-  if (!state?.timeout_until || isTimedOut(state)) return;
+  if (!state?.timeout_until || isTimedOut(state)) {
+    log.info("timeouts", "Timeout already lifted or extended; skipping", {
+      ...fields,
+      timeoutUntil: state?.timeout_until ?? null,
+    });
+    return;
+  }
   const community = await getCommunity(communityId);
-  if (!community || community.guild_id !== guild.id) return;
+  if (!community || community.guild_id !== guild.id) {
+    log.warn("timeouts", "Community missing or in another guild; skipping", {
+      ...fields,
+      guild: guild.id,
+      communityGuild: community?.guild_id,
+    });
+    return;
+  }
+  log.info("timeouts", "Lifting expired timeout", fields);
   await applyMemberAccess(
     guild,
     community,
@@ -957,11 +1481,17 @@ async function liftTimeout(
  * Runs at startup and then hourly as a safety net for the timers.
  */
 export async function syncCommunityTimeouts(guild: Guild): Promise<void> {
-  const { data, error } = await db()
-    .from("ws_discord_community_members")
-    .select("community_id, user_id, timeout_until")
-    .not("timeout_until", "is", null);
-  if (error) throw error;
+  log.info("timeouts", "Syncing community timeouts", { guild: guild.id });
+  const data = await dbStep(
+    "listTimeouts",
+    {},
+    () =>
+      db()
+        .from("ws_discord_community_members")
+        .select("community_id, user_id, timeout_until")
+        .not("timeout_until", "is", null),
+    (rows) => ({ count: rows?.length ?? 0 })
+  );
 
   for (const row of data ?? []) {
     try {
@@ -976,7 +1506,15 @@ export async function syncCommunityTimeouts(guild: Guild): Promise<void> {
         );
       }
     } catch (e) {
-      logError(e, __filename);
+      log.error("timeouts", "Failed to sync timeout", e, {
+        community: row.community_id,
+        user: row.user_id,
+      });
     }
   }
+  log.info("timeouts", "Synced community timeouts", {
+    guild: guild.id,
+    rows: data?.length ?? 0,
+    activeTimers: timeoutTimers.size,
+  });
 }

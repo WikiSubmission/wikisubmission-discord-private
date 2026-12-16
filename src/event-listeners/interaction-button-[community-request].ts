@@ -9,7 +9,7 @@ import {
   releasePendingRequest,
   updateCommunity,
 } from "../utils/community-channels";
-import { logError } from "../utils/log-error";
+import { communityLog as log, interactionFields } from "../utils/community-log";
 
 export default function listener(): WEventListener {
   return {
@@ -22,15 +22,32 @@ export default function listener(): WEventListener {
       if (!match) return;
       const [, decision, rawId] = match;
       const guild = interaction.guild;
+      const scope = "review";
+      const base = { ...interactionFields(interaction), decision, request: rawId };
+      log.info(scope, "Review button pressed", base);
 
       try {
         const member = await guild.members
           .fetch(interaction.user.id)
-          .catch(() => null);
+          .catch((e) => {
+            log.warn(scope, "Could not fetch reviewer member", {
+              ...base,
+              error: e instanceof Error ? e.message : String(e),
+            });
+            return null;
+          });
         const roleNames = member?.roles.cache.map((r) => r.name) ?? [];
         const isReviewer = roleNames.some((n) => COMMUNITY_REVIEWER_ROLES.includes(n));
 
+        log.info(scope, "Checked reviewer roles", {
+          ...base,
+          roles: roleNames,
+          allowedRoles: COMMUNITY_REVIEWER_ROLES,
+          isReviewer,
+        });
+
         if (!isReviewer) {
+          log.warn(scope, "Rejected: not a reviewer", base);
           await interaction.reply({
             content:
               "Only admins can review community requests." +
@@ -48,6 +65,11 @@ export default function listener(): WEventListener {
           interaction.user.id
         );
         if (!community || community.guild_id !== guild.id) {
+          log.warn(scope, "Rejected: request not claimable", {
+            ...base,
+            claimed: !!community,
+            communityGuild: community?.guild_id,
+          });
           await interaction.editReply(
             "This request was already reviewed, is being reviewed by another admin, or no longer exists."
           );
@@ -72,11 +94,21 @@ export default function listener(): WEventListener {
               extra: [{ name: "Channels", value: describeChannels(active) }],
             });
           } catch (error) {
-            await releasePendingRequest(community.id);
+            log.error(scope, "Approval failed; releasing claim", error, {
+              ...base,
+              community: community.id,
+            });
+            await releasePendingRequest(community.id).catch((e) =>
+              log.error(scope, "Failed to release claim", e, {
+                ...base,
+                community: community.id,
+              })
+            );
             throw error;
           }
         } else {
           await updateCommunity(community.id, { status: "denied" });
+          log.info(scope, "Request denied", { ...base, community: community.id });
           resultText = `Denied by <@${interaction.user.id}>`;
           color = "DarkRed";
         }
@@ -93,30 +125,61 @@ export default function listener(): WEventListener {
             components: [],
             allowedMentions: { parse: [] },
           })
-          .catch((e) => logError(e, __filename));
+          .then(() => log.info(scope, "Closed request message", base))
+          .catch((e) =>
+            log.error(scope, "Failed to edit request message", e, {
+              ...base,
+              message: interaction.message.id,
+            })
+          );
 
         // [Let the requester know]
         const requester = await interaction.client.users
           .fetch(community.requested_by_id)
-          .catch(() => null);
+          .catch((e) => {
+            log.warn(scope, "Could not fetch requester", {
+              ...base,
+              requester: community.requested_by_id,
+              error: e instanceof Error ? e.message : String(e),
+            });
+            return null;
+          });
         await requester
           ?.send(
             decision === "approve"
               ? `✅ Your community request **${community.name}** on ${guild.name} was approved. Your channels are ready, and sheriffs can use \`/sheriff\` to manage them.`
               : `Your community request **${community.name}** on ${guild.name} was not approved. Reach out to an admin if you have questions.`
           )
-          .catch(() => null);
+          .then((m) =>
+            m && log.info(scope, "DM sent to requester", {
+              ...base,
+              requester: community.requested_by_id,
+            })
+          )
+          .catch((e) => {
+            log.warn(scope, "Could not DM requester", {
+              ...base,
+              requester: community.requested_by_id,
+              error: e instanceof Error ? e.message : String(e),
+            });
+            return null;
+          });
 
+        log.info(scope, "Review finished", { ...base, community: community.id });
         await interaction.editReply(
           decision === "approve"
             ? `✅ Created **${community.name}**.`
             : `Denied **${community.name}**.`
         );
       } catch (error) {
-        logError(error, __filename);
+        log.error(scope, "Review handler failed", error, base);
+        const detail =
+          error instanceof Error &&
+          error.message.startsWith("The bot is missing permissions")
+            ? error.message
+            : "Check that the bot can manage roles and channels.";
         const response = {
-          content:
-            "Something went wrong while handling this request. Check that the bot can manage roles and channels.",
+          content: `Something went wrong while handling this request. ${detail}`,
         };
         if (interaction.deferred || interaction.replied) {
           await interaction.editReply(response).catch(() => null);
