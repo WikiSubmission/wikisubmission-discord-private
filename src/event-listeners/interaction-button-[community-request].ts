@@ -77,6 +77,7 @@ export default function listener(): WEventListener {
         }
 
         let resultText: string;
+        let channelLinks = "";
         let color: "DarkGreen" | "DarkRed";
         if (decision === "approve") {
           try {
@@ -86,7 +87,8 @@ export default function listener(): WEventListener {
               community.requested_owner_ids,
               interaction.user.id
             );
-            resultText = `Approved by <@${interaction.user.id}>: ${describeChannels(active)}`;
+            channelLinks = describeChannels(active);
+            resultText = `Approved by <@${interaction.user.id}>: ${channelLinks}`;
             color = "DarkGreen";
             await logCommunityAction(guild, active, {
               action: "Community approved and created",
@@ -147,7 +149,7 @@ export default function listener(): WEventListener {
         await requester
           ?.send(
             decision === "approve"
-              ? `✅ Your community request **${community.name}** on ${guild.name} was approved. Your channels are ready, and sheriffs can use \`/sheriff\` to manage them.`
+              ? `✅ Your community request **${community.name}** on ${guild.name} was approved. Your channels are ready (${channelLinks}), and sheriffs can use \`/sheriff\` to manage them.`
               : `Your community request **${community.name}** on ${guild.name} was not approved. Reach out to an admin if you have questions.`
           )
           .then((m) =>

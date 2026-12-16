@@ -1024,8 +1024,15 @@ export async function provisionCommunity(
 
     const assigned = await assignSheriffs(guild, updated, sheriffRole, ownerIds);
 
+    // Ping the sheriffs so the new channel shows up for them right away.
+    const pinged = assigned.length ? assigned : [...new Set(ownerIds)];
     await text
       .send({
+        content:
+          `In the name of God, Most Gracious, Most Merciful\n\n` +
+          (pinged.length
+            ? `${pinged.map((id) => `<@${id}>`).join(" ")}, your community is ready.`
+            : "This community is ready."),
         embeds: [
           new EmbedBuilder()
             .setTitle(`Welcome to ${community.name}`)
@@ -1041,10 +1048,14 @@ export async function provisionCommunity(
             })
             .setColor(color),
         ],
-        allowedMentions: { parse: [] },
+        allowedMentions: { parse: [], users: pinged },
       })
       .then((m) =>
-        log.info(scope, "Posted welcome message", { ...base, message: m.id })
+        log.info(scope, "Posted welcome message", {
+          ...base,
+          message: m.id,
+          pinged,
+        })
       )
       .catch((e) =>
         log.error(scope, "Failed to post welcome message", e, {
