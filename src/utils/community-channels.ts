@@ -1523,6 +1523,7 @@ export async function deleteCommunity(
   const targets: [GuildBasedChannel | null, string][] = [
     [channels.text, "text channel"],
     [channels.voice, "voice channel"],
+    [channels.category, "category"],
   ];
   for (const [channel, label] of targets) {
     if (!channel) continue;
@@ -1534,6 +1535,7 @@ export async function deleteCommunity(
 
   for (const [roleId, label] of [
     [community.sheriff_role_id, "sheriff role"],
+    [community.member_role_id, "member role"],
   ] as const) {
     if (!roleId) continue;
     const role = await guild.roles.fetch(roleId).catch(() => null);
