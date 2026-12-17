@@ -34,9 +34,6 @@ export type CommunityMemberPatch = Partial<
   >
 >;
 
-// Optional: if a category with this name exists, its permission overwrites are
-// the baseline copied into every community, and new communities go below it.
-export const COMMUNITY_TEMPLATE_CATEGORY_NAME = "Spaces";
 export const TEXT_CHANNEL_NAME = "chat";
 export const VOICE_CHANNEL_NAME = "Voice";
 export const ARCHIVED_SUFFIX = " (archived)";
@@ -118,6 +115,25 @@ const TIMEOUT_VOICE = [
   P.AddReactions,
 ];
 const BLOCKED = [P.ViewChannel, P.Connect, P.SendMessages];
+
+type PresetEntry = {
+  /** Role name as getRole resolves it, or "@everyone". */
+  role: string;
+  text?: { allow?: bigint[]; deny?: bigint[] };
+  voice?: { allow?: bigint[]; deny?: bigint[] };
+};
+
+// The baseline every community's category and channels start from. Private
+// communities then drop the access allows here and hide from @everyone; the
+// member role, sheriffs, bot, Jail and Unverified are added on top. Roles that
+// don't exist in the guild are skipped.
+const COMMUNITY_PERMISSION_PRESET: PresetEntry[] = [
+  {
+    role: "@everyone",
+    text: { allow: ACCESS_TEXT },
+    voice: { allow: ACCESS_VOICE },
+  },
+];
 
 type ChannelKind = "category" | "text" | "voice";
 type Overwrite = {
@@ -426,15 +442,28 @@ function toOptions(overwrite: Overwrite): PermissionOverwriteOptions {
   return options;
 }
 
-/** The optional category admins use to set the baseline for every community. */
-function getTemplateCategory(guild: Guild): CategoryChannel | null {
-  return (
-    guild.channels.cache.find(
-      (c): c is CategoryChannel =>
-        c.type === ChannelType.GuildCategory &&
-        c.name === COMMUNITY_TEMPLATE_CATEGORY_NAME
-    ) ?? null
-  );
+/** Resolves COMMUNITY_PERMISSION_PRESET into overwrites for one channel kind. */
+function presetOverwrites(guild: Guild, kind: ChannelKind): Overwrite[] {
+  const list: Overwrite[] = [];
+  for (const entry of COMMUNITY_PERMISSION_PRESET) {
+    const id =
+      entry.role === "@everyone" ? guild.id : getRole(entry.role, guild)?.id;
+    if (!id) {
+      log.warn("permissions", "Preset role not found; skipped", {
+        guild: guild.id,
+        role: entry.role,
+      });
+      continue;
+    }
+    mergeOverwrite(
+      list,
+      id,
+      OverwriteType.Role,
+      forKind(kind, entry.text?.allow ?? [], entry.voice?.allow ?? []),
+      forKind(kind, entry.text?.deny ?? [], entry.voice?.deny ?? [])
+    );
+  }
+  return list;
 }
 
 /** Jailed members who hold this community's member or sheriff role. */
@@ -457,20 +486,11 @@ function buildActiveOverwrites(
   kind: ChannelKind,
   members: CommunityMember[]
 ): Overwrite[] {
-  // Start from the template category, if there is one, so admins can set the
-  // server-wide baseline for every community in one place.
-  const template = getTemplateCategory(guild);
-  const list: Overwrite[] =
-    template?.permissionOverwrites.cache.map((o) => ({
-      id: o.id,
-      type: o.type,
-      allow: o.allow.bitfield,
-      deny: o.deny.bitfield,
-    })) ?? [];
+  const list = presetOverwrites(guild, kind);
 
   if (community.is_private) {
     // Any role's allow beats the @everyone deny, so the access copied from
-    // the template has to go too. The member role, sheriffs and the bot are
+    // the preset has to go too. The member role, sheriffs and the bot are
     // added below; Administrator still sees everything.
     const access = combine([P.ViewChannel, P.Connect]);
     for (const overwrite of list) overwrite.allow &= invert(access);
@@ -532,7 +552,6 @@ function buildActiveOverwrites(
     community: community.id,
     kind,
     private: community.is_private,
-    template: template?.id ?? null,
     sheriffRole: community.sheriff_role_id,
     memberRole: community.member_role_id,
     memberStates: members.length,
@@ -927,12 +946,11 @@ export async function provisionCommunity(
       member_role_id: memberRole?.id ?? null,
     };
     const reason = `Community channels: ${community.name}`;
-    const template = getTemplateCategory(guild);
 
     const category = await log.step(
       scope,
       "Create category",
-      { ...base, template: template?.id ?? null },
+      base,
       () =>
         guild.channels.create({
           name: community.name.slice(0, 100),
@@ -952,23 +970,6 @@ export async function provisionCommunity(
       id: category.id,
       delete: (r) => category.delete(r),
     });
-    if (template) {
-      await category
-        .setPosition(template.position + 1, { reason })
-        .then(() =>
-          log.info(scope, "Placed category below template", {
-            ...base,
-            template: template.id,
-          })
-        )
-        .catch((e) =>
-          log.warn(scope, "Could not position category", {
-            ...base,
-            error: errorText(e),
-          })
-        );
-    }
-
     const text = await log.step(
       scope,
       "Create text channel",
@@ -1628,12 +1629,17 @@ export function targetRestriction(
     actor: actor.id,
     target: target.id,
     targetIsSheriff: isSheriff(target, community),
-    targetIsStaff: authenticateMember(target, "MOD_AND_ABOVE"),
+    targetIsMod: authenticateMember(target, "MOD_AND_ABOVE"),
+    targetIsAdmin: authenticateMember(target, "ADMIN"),
     restriction: result,
   });
   return result;
 }
 
+/**
+ * Inside a community the ranks are: admins, then the community's sheriffs,
+ * then mods, then everyone else. Admins can't be targeted at all.
+ */
 function computeTargetRestriction(
   actor: GuildMember,
   target: GuildMember,
@@ -1641,14 +1647,20 @@ function computeTargetRestriction(
 ): string | null {
   if (target.id === actor.id) return "You can't use this on yourself.";
   if (target.user.bot) return "Bots can't be moderated with sheriff commands.";
-  if (authenticateMember(target, "MOD_AND_ABOVE")) {
-    return "Server staff can't be moderated with sheriff commands.";
+  if (authenticateMember(target, "ADMIN")) {
+    return "Admins can't be moderated with sheriff commands.";
+  }
+  const actorIsAdmin = authenticateMember(actor, "ADMIN");
+  const actorIsSheriff = isSheriff(actor, community);
+  if (isSheriff(target, community) && !actorIsAdmin) {
+    return "Only an admin can moderate another sheriff of this community.";
   }
   if (
-    isSheriff(target, community) &&
-    !authenticateMember(actor, "MOD_AND_ABOVE")
+    authenticateMember(target, "MOD_AND_ABOVE") &&
+    !actorIsSheriff &&
+    !actorIsAdmin
   ) {
-    return "Only server staff can moderate another sheriff of this community.";
+    return "Only this community's sheriffs or an admin can moderate a mod here.";
   }
   return null;
 }
