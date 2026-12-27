@@ -16,7 +16,7 @@ export default function Command(): WSlashCommand {
   return {
     name: "welcome-messages",
     description: "Edit the welcome or warning embed sent to new members by DM.",
-    access_control: "ADMIN",
+    access_control: "MOD_AND_ABOVE",
     disabled_in_dm: true,
     options: [
       {
